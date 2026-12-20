@@ -2,7 +2,18 @@ import { describe, expect, it } from "vitest";
 import { InMemoryOmegaDurableTaskJournalStore } from "@future-agi/omega-core";
 import { openJobQueue, submitJob } from "../jobs/queue.js";
 import { noSleep } from "../test-helpers.js";
-import { describeOutcome, drainQueue, processNextJob, type JobHandler, type ProcessDeps } from "./process.js";
+import { StepParked } from "../saga/saga.js";
+import {
+  DEFAULT_MAX_LIMIT_WAIT_MS,
+  LIMITED_REASON_PREFIX,
+  describeOutcome,
+  drainQueue,
+  limitWait,
+  limitedSince,
+  processNextJob,
+  type JobHandler,
+  type ProcessDeps,
+} from "./process.js";
 
 const okHandler: JobHandler = () => [{ stepId: "only", run: () => "ok", compensate: () => undefined }];
 const failingHandler: JobHandler = () => [
@@ -135,6 +146,58 @@ describe("drainQueue", () => {
     };
     await expect(drainQueue(deps, { exitWhenIdle: false, pollMs: 1, sleep })).rejects.toThrow("stop");
     expect(queue.getLiveByIdempotencyKey("job-1")?.state).toBe("done");
+  });
+});
+
+describe("limited jobs", () => {
+  const parkingHandler: JobHandler = () => [
+    { stepId: "only", run: () => Promise.reject(new StepParked("only: usage limit", 5_000, "reset time reported")), compensate: () => undefined },
+  ];
+
+  it("defers the job without using an attempt and reports one limited outcome", async () => {
+    let clock = 1_000;
+    const queue = openJobQueue({ now: () => clock });
+    const messages: string[] = [];
+    const deps: ProcessDeps = {
+      queue,
+      journal: new InMemoryOmegaDurableTaskJournalStore(),
+      handlers: { park: parkingHandler },
+      workerId: "w",
+      now: () => clock,
+      log: (m) => void messages.push(m),
+    };
+    const { item } = submitJob(queue, job("park"));
+    const outcomes = await drainQueue(deps, { exitWhenIdle: true, pollMs: 0, sleep: noSleep });
+    expect(outcomes).toEqual([{ kind: "limited", jobId: "job-1", reason: "only: usage limit", until: 5_000, why: "reset time reported" }]);
+    expect(queue.get(item.id)).toMatchObject({ state: "queued", attempts: 0, notBefore: 5_000, lastError: `${LIMITED_REASON_PREFIX}only: usage limit` });
+    expect(messages.at(-1)).toBe("job job-1 limited (only: usage limit); waiting until 1970-01-01T00:00:05.000Z (reset time reported)");
+    expect(limitedSince(queue.listEvents(), item.id)).toBe(1_000);
+
+    clock = 5_000;
+    expect((await processNextJob(deps)).kind).toBe("limited");
+    expect(limitedSince(queue.listEvents(), item.id)).toBe(1_000);
+  });
+
+  it("reports a lost lease when the defer is refused", async () => {
+    const { queue, deps } = setup({ park: parkingHandler });
+    submitJob(queue, job("park"));
+    const refusing = { ...deps, queue: Object.assign(Object.create(queue) as typeof queue, { defer: () => { throw new Error("stale lease"); } }) };
+    expect(await processNextJob(refusing)).toMatchObject({ kind: "failed", error: "only: usage limit; lease lost: stale lease" });
+  });
+
+  it("limitedSince ignores other items and other reschedules", () => {
+    const event = (itemId: string, type: string, at: number, error?: string) => ({ itemId, type, at, error }) as never;
+    expect(limitedSince([event("x", "rescheduled", 1, "limited: a"), event("i", "rescheduled", 2, "budget"), event("i", "failed", 3, "limited: b")], "i")).toBeUndefined();
+    expect(limitedSince([event("i", "rescheduled", 9, "limited: a"), event("i", "rescheduled", 4, "limited: b")], "i")).toBe(4);
+  });
+
+  it("limitWait caps the wait at the end of the max limit wait while it is ahead", () => {
+    const parked = new StepParked("m", 10_000, "note");
+    expect(limitWait(parked, 0, undefined, 3_000)).toEqual({ until: 3_000, why: "max limit wait ends then; runs on the fallback model" });
+    expect(limitWait(parked, 0, undefined, 20_000)).toEqual({ until: 10_000, why: "note" });
+    // past the max wait (already on the fallback): wait for the reset itself
+    expect(limitWait(parked, 5_000, 0, 3_000)).toEqual({ until: 10_000, why: "note" });
+    expect(limitWait(new StepParked("m", 1), 5, undefined, DEFAULT_MAX_LIMIT_WAIT_MS).until).toBe(5);
   });
 });
 

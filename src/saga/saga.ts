@@ -31,20 +31,51 @@ export interface SagaInput {
   readonly journal: OmegaDurableTaskJournalStore;
 }
 
+/**
+ * Thrown by a step's `run` when it cannot finish now but has not failed (for example a usage limit).
+ * The saga stops without journaling a failure: the step stays `started`, exactly as if the process
+ * had died, so the next run of the saga compensates it and runs it again under the same idempotency
+ * key, while earlier steps replay from the journal. `runSaga` rethrows it once the step is parked.
+ */
+export class StepParked extends Error {
+  constructor(
+    message: string,
+    /** Epoch ms before which running the step again is pointless. */
+    readonly resumeAt: number,
+    /** Says where `resumeAt` came from, for the log. */
+    readonly resumeNote = "step asked to wait",
+  ) {
+    super(message);
+    this.name = "StepParked";
+  }
+}
+
 export interface SagaResult {
   readonly receipt: OmegaDurableTaskEpochReceipt;
   /** Steps that were found `started` with no result and were compensated before re-running. */
   readonly compensated: readonly string[];
 }
 
-/** Maps saga steps to Omega durable-task `activity` steps (replayed from the journal once succeeded). */
-export function toOmegaSteps(steps: readonly SagaStep[]): OmegaDurableTaskStepDefinition[] {
+/** A promise that never settles: a parked step's journal record must stay `started`. */
+const never = (): Promise<never> => new Promise<never>(() => undefined);
+
+/**
+ * Maps saga steps to Omega durable-task `activity` steps (replayed from the journal once succeeded).
+ * A step that throws `StepParked` is reported to `onPark` and its handler never settles.
+ */
+export function toOmegaSteps(steps: readonly SagaStep[], onPark?: (parked: StepParked) => void): OmegaDurableTaskStepDefinition[] {
   return steps.map((step) => ({
     stepId: step.stepId,
     stepKind: "activity",
-    handler: async ({ stepId, idempotencyKey, priorResults }) => ({
-      result: await step.run({ stepId, idempotencyKey, priorResults }),
-    }),
+    handler: async ({ stepId, idempotencyKey, priorResults }) => {
+      try {
+        return { result: await step.run({ stepId, idempotencyKey, priorResults }) };
+      } catch (error) {
+        if (onPark === undefined || !(error instanceof StepParked)) throw error;
+        onPark(error);
+        return never();
+      }
+    },
   }));
 }
 
@@ -81,12 +112,17 @@ export async function runSaga(input: SagaInput): Promise<SagaResult> {
   });
   const interrupted = interruptedSteps(plan);
   for (const step of interrupted) await stepById(steps, step.stepId).compensate(step);
-  const receipt = await runOmegaDurableTaskEpoch({
+  const compensated = interrupted.map((step) => step.stepId);
+  let park: (parked: StepParked) => void = () => undefined;
+  const parked = new Promise<never>((_, reject) => (park = reject));
+  // A parked step leaves the epoch pending for good; the race rejects as soon as it parks.
+  const epoch = runOmegaDurableTaskEpoch({
     taskId,
     epochId,
-    steps: toOmegaSteps(steps),
+    steps: toOmegaSteps(steps, park),
     journal,
-    takeOverStepIds: interrupted.map((step) => step.stepId),
+    takeOverStepIds: compensated,
   });
-  return { receipt, compensated: interrupted.map((step) => step.stepId) };
+  const receipt = await Promise.race([epoch, parked]);
+  return { receipt, compensated };
 }

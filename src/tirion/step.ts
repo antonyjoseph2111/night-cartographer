@@ -1,5 +1,5 @@
 import { sleep as realSleep } from "../jobs/echo-steps.js";
-import type { SagaStep } from "../saga/saga.js";
+import { StepParked, type SagaStep } from "../saga/saga.js";
 import { killRecordedGroup, pidFilePath, runInGroup } from "./process-group.js";
 import {
   TIRION_DEFAULTS,
@@ -33,6 +33,29 @@ export interface TirionStepOptions {
   readonly retryDelayMs?: (attempt: number) => number;
   readonly signal?: AbortSignal;
   readonly log?: (message: string) => void;
+  /** How long to wait on a usage limit when Tirion reports no reset time. Default 15 minutes. */
+  readonly defaultLimitWaitMs?: number;
+  readonly now?: () => number;
+}
+
+export const DEFAULT_LIMIT_WAIT_MS = 15 * 60_000;
+
+/** A Tirion run stopped by a usage or rate limit. The saga parks the step until `resumeAt`. */
+export class TirionLimited extends StepParked {
+  constructor(
+    readonly stepId: string,
+    readonly reason: string,
+    resumeAt: number,
+    /** True when `resumeAt` is the reset time Tirion reported, false for the default wait. */
+    readonly reportedReset: boolean,
+  ) {
+    super(
+      `${stepId}: usage limit: ${reason}`,
+      resumeAt,
+      reportedReset ? "reset time reported by tirion" : "no reset time reported, default wait",
+    );
+    this.name = "TirionLimited";
+  }
 }
 
 /**
@@ -44,6 +67,7 @@ export function tirionStep(options: TirionStepOptions): SagaStep {
   const wait = options.sleep ?? realSleep;
   const delay = options.retryDelayMs ?? retryDelayMs;
   const maxAttempts = options.maxAttempts ?? TIRION_DEFAULTS.maxAttempts;
+  const now = options.now ?? Date.now;
   return {
     stepId: options.stepId,
     run: async ({ idempotencyKey, priorResults = {} }) => {
@@ -64,8 +88,13 @@ export function tirionStep(options: TirionStepOptions): SagaStep {
           pidFile: pidFilePath(options.stateDir, idempotencyKey),
           ...(options.signal === undefined ? {} : { signal: options.signal }),
         });
-        const decision = decideTirionOutcome(run);
+        const at = now();
+        const decision = decideTirionOutcome(run, at);
         if (decision.kind === "succeeded") return toStepResult(decision.result, attempt);
+        if (decision.kind === "limited") {
+          const resumeAt = decision.resetAt ?? at + (options.defaultLimitWaitMs ?? DEFAULT_LIMIT_WAIT_MS);
+          throw new TirionLimited(options.stepId, decision.reason, resumeAt, decision.resetAt !== undefined);
+        }
         if (decision.kind === "failed" || attempt >= maxAttempts) {
           throw new Error(`${options.stepId}: ${decision.reason} (attempt ${attempt} of ${maxAttempts})`);
         }

@@ -7,15 +7,33 @@
 #   garbage  print non-JSON, exit 0
 #   nosession print a success result without session_id, exit 0
 #   hang     start a child `sleep` (pid to FAKE_TIRION_CHILD_PID) and wait forever
-# FAKE_TIRION_ARGS, when set, receives the arguments one per line.
+#   limited  fail on a usage limit (exit 1, "usage limit" error, 429 on stderr). The reset time is
+#            FAKE_TIRION_RESET_AT when set, else none. Succeeds instead after FAKE_TIRION_LIMIT_TIMES
+#            limited runs (count in FAKE_TIRION_COUNTER), or when --build-base-model is
+#            FAKE_TIRION_OK_MODEL (a fallback model with quota left).
+# FAKE_TIRION_ARGS, when set, receives the arguments one per line (FAKE_TIRION_ARGS_LOG appends them,
+# one run per line).
 set -u
 if [[ -n "${FAKE_TIRION_ARGS:-}" ]]; then printf '%s\n' "$@" > "$FAKE_TIRION_ARGS"; fi
+if [[ -n "${FAKE_TIRION_ARGS_LOG:-}" ]]; then echo "$*" >> "$FAKE_TIRION_ARGS_LOG"; fi
 cd_dir=""
+model=""
 while (($#)); do
   if [[ $1 == --cd ]]; then cd_dir=${2:-}; fi
+  if [[ $1 == --build-base-model ]]; then model=${2:-}; fi
   shift
 done
 mode=${FAKE_TIRION_MODE:-success}
+if [[ $mode == limited ]]; then
+  if [[ -n "${FAKE_TIRION_OK_MODEL:-}" && $model == "$FAKE_TIRION_OK_MODEL" ]]; then
+    mode=success
+  elif [[ -n "${FAKE_TIRION_LIMIT_TIMES:-}" ]]; then
+    n=$(cat "$FAKE_TIRION_COUNTER" 2>/dev/null || echo 0)
+    n=$((n + 1))
+    echo "$n" > "$FAKE_TIRION_COUNTER"
+    if ((n > FAKE_TIRION_LIMIT_TIMES)); then mode=success; fi
+  fi
+fi
 if [[ $mode == flaky ]]; then
   n=$(cat "$FAKE_TIRION_COUNTER" 2>/dev/null || echo 0)
   n=$((n + 1))
@@ -31,6 +49,12 @@ case $mode in
   conn)
     echo '{"schema_version":1,"outcome":{"status":"failed"},"exit_code":75,"exit_classification":"connection_lost","error":"provider unreachable"}'
     exit 75 ;;
+  limited)
+    resets=""
+    if [[ -n "${FAKE_TIRION_RESET_AT:-}" ]]; then resets="; resets at ${FAKE_TIRION_RESET_AT}"; fi
+    echo "Error: provider answered 429 Too Many Requests" >&2
+    echo "{\"schema_version\":1,\"outcome\":{\"status\":\"failed\"},\"exit_code\":1,\"exit_classification\":\"failure\",\"session_id\":\"sess_limited\",\"error\":\"You've hit your usage limit for ${model:-this model}${resets}\"}"
+    exit 1 ;;
   failure)
     echo '{"schema_version":1,"outcome":{"status":"failed"},"exit_code":1,"exit_classification":"failure","error":"model refused"}'
     exit 1 ;;

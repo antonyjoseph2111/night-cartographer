@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { InMemoryOmegaDurableTaskJournalStore, runOmegaDurableTaskEpoch } from "@future-agi/omega-core";
 import { waitFor } from "../test-helpers.js";
-import { interruptedSteps, runSaga, toOmegaSteps, type SagaStep } from "./saga.js";
+import { StepParked, interruptedSteps, runSaga, toOmegaSteps, type SagaStep } from "./saga.js";
 
 function recordingSteps(ids: readonly string[]) {
   const runs: string[] = [];
@@ -21,6 +21,47 @@ function recordingSteps(ids: readonly string[]) {
 
 const ids = ["a", "b", "c"];
 const task = { taskId: "task-1", epochId: "epoch-1" };
+
+describe("runSaga with a parked step", () => {
+  it("rethrows the park, leaves the step started, then compensates and re-runs only that step", async () => {
+    const journal = new InMemoryOmegaDurableTaskJournalStore();
+    const { steps, runs, compensations } = recordingSteps(ids);
+    let parkNext = true;
+    const parking: SagaStep = {
+      ...(steps[1] as SagaStep),
+      run: (context) => {
+        if (parkNext) {
+          parkNext = false;
+          throw new StepParked("limited", 1234, "reset time reported");
+        }
+        return (steps[1] as SagaStep).run(context);
+      },
+    };
+    const sagaSteps = [steps[0] as SagaStep, parking, steps[2] as SagaStep];
+
+    const parked = await runSaga({ ...task, steps: sagaSteps, journal }).catch((e: unknown) => e);
+    expect(parked).toBeInstanceOf(StepParked);
+    expect(parked).toMatchObject({ message: "limited", resumeAt: 1234, resumeNote: "reset time reported" });
+    expect(runs).toEqual(["a"]);
+
+    const { receipt, compensated } = await runSaga({ ...task, steps: sagaSteps, journal });
+    expect(receipt.status).toBe("succeeded");
+    expect(receipt.counts.replayed).toBe(1);
+    expect(compensated).toEqual(["b"]);
+    expect(compensations.map((c) => c.stepId)).toEqual(["b"]);
+    expect(runs).toEqual(["a", "b", "c"]);
+  });
+
+  it("StepParked has a default note", () => {
+    expect(new StepParked("m", 1)).toMatchObject({ name: "StepParked", resumeNote: "step asked to wait" });
+  });
+
+  it("toOmegaSteps without onPark treats a park as an ordinary failure", async () => {
+    const step: SagaStep = { stepId: "p", run: () => Promise.reject(new StepParked("x", 1)), compensate: () => undefined };
+    const [omega] = toOmegaSteps([step]);
+    await expect(omega?.handler?.({ stepId: "p", idempotencyKey: "k" } as never)).rejects.toThrow("x");
+  });
+});
 
 describe("runSaga", () => {
   it("runs every step once and journals it", async () => {
