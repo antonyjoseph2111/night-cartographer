@@ -77,31 +77,31 @@ describe("tirion job on a usage limit", () => {
   });
 
   it("waits until the reset time tirion reports", async () => {
-    vi.stubEnv("FAKE_TIRION_RESET_AT", "2026-12-20T03:40:00Z");
+    vi.stubEnv("FAKE_TIRION_RESET_AT", "2026-12-20T03:10:00Z");
     const { queue, deps, item } = setup("limited");
     const outcome = await processNextJob(deps);
-    expect(outcome).toMatchObject({ kind: "limited", until: START + 40 * MIN, why: "reset time reported by tirion" });
-    expect(queue.get(item.id)?.notBefore).toBe(START + 40 * MIN);
+    expect(outcome).toMatchObject({ kind: "limited", until: START + 10 * MIN, why: "reset time reported by tirion" });
+    expect(queue.get(item.id)?.notBefore).toBe(START + 10 * MIN);
   });
 
   it("runs on the fallback model once it has been limited longer than the max wait", async () => {
     vi.stubEnv("FAKE_TIRION_RESET_AT", "2026-12-20T09:00:00Z"); // 6 hours away
-    vi.stubEnv("FAKE_TIRION_OK_MODEL", "gemini-flash-latest");
+    vi.stubEnv("FAKE_TIRION_OK_MODEL", "gemini-4-hydrogen");
     const { queue, deps, item, messages, models, advance } = setup("limited");
 
-    // the reset is past the 2 h max wait, so the job comes back when the max wait ends
+    // the reset is past the 20 min max wait, so the job comes back when the max wait ends
     expect(await processNextJob(deps)).toMatchObject({
       kind: "limited",
-      until: START + 120 * MIN,
+      until: START + 20 * MIN,
       why: "max limit wait ends then; runs on the fallback model",
     });
-    advance(120 * MIN);
+    advance(20 * MIN);
     expect(await processNextJob(deps)).toMatchObject({ kind: "done", jobId: "fix-1" });
     expect(queue.get(item.id)?.state).toBe("done");
-    expect(models()).toEqual(["claude-sonnet-5-5", "gemini-flash-latest"]);
+    expect(models()).toEqual(["claude-sonnet-5-5", "gemini-4-hydrogen"]);
     expect(messages).toContain(
-      "job fix-1 limited since 2026-12-20T03:00:00.000Z (120 min, max wait 120 min): " +
-        "running fixer on fallback model google/gemini-flash-latest instead of claude-plan/claude-sonnet-5-5",
+      "job fix-1 limited since 2026-12-20T03:00:00.000Z (20 min, max wait 20 min): " +
+        "running fixer on fallback model google/gemini-4-hydrogen instead of claude-plan/claude-sonnet-5-5",
     );
   });
 
@@ -118,13 +118,13 @@ describe("tirion job on a usage limit", () => {
 
   it("a fallback that is also limited waits again instead of spinning", async () => {
     const { deps, models, advance } = setup("limited");
-    for (let waited = 0; waited < 120; waited += 15) {
+    for (let waited = 0; waited < 20; waited += 15) {
       expect((await processNextJob(deps)).kind).toBe("limited");
       advance(15 * MIN);
     }
-    expect(await processNextJob(deps)).toMatchObject({ kind: "limited", until: START + 135 * MIN });
+    expect(await processNextJob(deps)).toMatchObject({ kind: "limited", until: START + 45 * MIN });
     expect(await processNextJob(deps)).toEqual({ kind: "idle" });
-    expect(models().at(-1)).toBe("gemini-flash-latest");
+    expect(models().at(-1)).toBe("gemini-4-hydrogen");
   });
 });
 
@@ -174,8 +174,8 @@ describe("selectModel", () => {
     const at = (limitedFor: number | undefined) =>
       selectModel(DEFAULT_CONFIG, "mapper", { now: START, limitedSince: limitedFor === undefined ? undefined : START - limitedFor });
     expect(at(undefined)).toEqual({ choice: { profile: "claude-plan", model: "claude-haiku-5-5" }, fallback: false });
-    expect(at(120 * MIN - 1).fallback).toBe(false);
-    expect(at(120 * MIN)).toEqual({ choice: { profile: "google", model: "gemini-flash-latest" }, fallback: true });
+    expect(at(20 * MIN - 1).fallback).toBe(false);
+    expect(at(20 * MIN)).toEqual({ choice: { profile: "google", model: "gemini-4-hydrogen" }, fallback: true });
   });
 });
 

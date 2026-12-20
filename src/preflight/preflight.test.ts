@@ -27,9 +27,9 @@ const SAMPLE_CONFIG: NightshiftConfig = {
       fixer: { profile: "claude-plan", model: "claude-sonnet-5-5" },
       mapper: { profile: "claude-plan", model: "claude-haiku-5-5" },
     },
-    fallback: { profile: "google", model: "gemini-flash-latest" },
+    fallback: { profile: "google", model: "gemini-4-hydrogen" },
   },
-  limits: { maxWaitMs: 7_200_000, defaultWaitMs: 900_000 },
+  limits: { maxWaitMs: 1_200_000, defaultWaitMs: 900_000 },
   repos: [
     {
       name: "shop",
@@ -163,7 +163,7 @@ describe("checkTirionProvidersJson", () => {
     const missingGoogle = JSON.stringify({ data: [{ provider_profile: "claude-plan", configured: true }, { provider_profile: "google", configured: false }] });
     const res = checkTirionProvidersJson(SAMPLE_CONFIG, missingGoogle);
     expect(res.ok).toBe(false);
-    expect(res.detail).toContain("fallback (google/gemini-flash-latest)");
+    expect(res.detail).toContain("fallback (google/gemini-4-hydrogen)");
     expect(checkTirionProvidersJson(SAMPLE_CONFIG, "not json").ok).toBe(false);
     expect(checkTirionProvidersJson(SAMPLE_CONFIG, "{}").ok).toBe(false);
   });

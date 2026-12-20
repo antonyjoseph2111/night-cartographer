@@ -293,8 +293,8 @@ describe("fixer model", () => {
     const steps = (deps.handlers[SONAR_FIX_TYPE] as JobHandler)(job, { now: Date.now(), limitedSince: Date.now() - 3 * 3_600_000 });
     const { receipt } = await runSaga({ taskId: "t", epochId: "e", steps, journal: deps.journal });
     expect(receipt.status).toBe("succeeded");
-    expect(s.tirionRuns()[0]).toContain("--build-provider-profile google --build-base-model gemini-flash-latest");
-    expect(s.messages).toContain(`job ${FIX_ID} fix-0: limited too long, running on fallback model google/gemini-flash-latest`);
+    expect(s.tirionRuns()[0]).toContain("--build-provider-profile google --build-base-model gemini-4-hydrogen");
+    expect(s.messages).toContain(`job ${FIX_ID} fix-0: limited too long, running on fallback model google/gemini-4-hydrogen`);
   }, 30_000);
 
   it("refuses a job whose payload holds no issue", () => {

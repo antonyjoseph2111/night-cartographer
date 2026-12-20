@@ -219,12 +219,12 @@ describe("a night with a usage-limit wait", () => {
         times: 1,
         model: "claude-plan/claude-sonnet-5-5",
         reason: "fix-0: usage limit: You've hit your usage limit for claude-sonnet-5-5; resets at 2026-12-20T06:00:00Z",
-        until: Date.parse("2026-12-20T03:09:00.100Z"),
-        resumedAt: Date.parse("2026-12-20T03:09:00.000Z"),
+        until: Date.parse("2026-12-20T01:29:00.100Z"),
+        resumedAt: Date.parse("2026-12-20T01:29:00.000Z"),
       },
     ]);
     expect(r.facts.fallbacks).toEqual([
-      { jobId: "sonar-fix:shop:AY-2", at: Date.parse("2026-12-20T03:09:00.000Z"), model: "google/gemini-flash-latest", limitedForMs: 7_199_900 },
+      { jobId: "sonar-fix:shop:AY-2", at: Date.parse("2026-12-20T01:29:00.000Z"), model: "google/gemini-4-hydrogen", limitedForMs: 1_199_900 },
     ]);
     expect(r.facts.holds.map((h) => h.jobId)).toEqual(["sonar-fix:shop:AY-3"]);
     expect(bullets(r.main)).toEqual([
@@ -232,12 +232,12 @@ describe("a night with a usage-limit wait", () => {
       "- On shift 01:00–03:30 (2h 30m). Used 2 of 2 Tirion runs.",
       "- 01:00: checked SonarQube for shop: 3 open issues, picked the top 3.",
       "- 01:05: hit the usage limit on claude-plan/claude-sonnet-5-5 (2 times) during the fix for typescript:S2259 in shop; waited 40 min, then carried on.",
-      "- 01:09: hit the usage limit on claude-plan/claude-sonnet-5-5 during the fix for typescript:S5332 in shop; waited 2h 00m, then carried on.",
-      "- 03:09: still limited after 2h 00m, so I switched the fix for typescript:S5332 in shop to google/gemini-flash-latest.",
+      "- 01:09: hit the usage limit on claude-plan/claude-sonnet-5-5 during the fix for typescript:S5332 in shop; waited 20 min, then carried on.",
+      "- 01:29: still limited after 20 min, so I switched the fix for typescript:S5332 in shop to google/gemini-4-hydrogen.",
       "- 03:30: used up tonight's budget of 2 Tirion runs; 1 fix job had to wait.",
     ]);
     expect(section(r.main, "## Needs you")).toContain("- 1 fix job is still waiting in the queue; it runs when the worker next starts.");
-    expect(r.details).toContain("- Models: claude-plan/claude-sonnet-5-5, google/gemini-flash-latest");
+    expect(r.details).toContain("- Models: claude-plan/claude-sonnet-5-5, google/gemini-4-hydrogen");
   });
 
   it("a wait still open when the log ends is reported as still waiting", () => {

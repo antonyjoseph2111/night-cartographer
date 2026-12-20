@@ -32,7 +32,7 @@ export interface Hold {
 export type AdmitJob = (job: Job, now: number) => Hold | undefined;
 
 /** Default for how long a job may stay limited before its handler switches to a fallback. */
-export const DEFAULT_MAX_LIMIT_WAIT_MS = 2 * 60 * 60_000;
+export const DEFAULT_MAX_LIMIT_WAIT_MS = 20 * 60_000;
 
 export interface ProcessDeps {
   readonly queue: WorkQueue;
