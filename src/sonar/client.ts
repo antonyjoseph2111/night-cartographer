@@ -59,7 +59,7 @@ export interface SonarClient {
  * `expect`: the same commit when Sonar reports one, else an analysis date at or after `analyzedAfter`.
  */
 export function prAnalysisFresh(body: unknown, pullRequest: string, expect: Pick<PrGateOptions, "commitSha" | "analyzedAfter">): boolean {
-  const entry = asArray(asRecord(body)["pullRequests"]).map(asRecord).find((pr) => pr["key"] === pullRequest);
+  const entry = asArray(asRecord(body)["pullRequests"]).map((pr) => asRecord(pr)).find((pr) => pr["key"] === pullRequest);
   if (entry === undefined) return false;
   const sha = asRecord(entry["commit"])["sha"];
   if (expect.commitSha !== undefined && typeof sha === "string") return sha === expect.commitSha;
@@ -158,7 +158,7 @@ export function createSonarClient(options: SonarClientOptions): SonarClient {
       if (set === "mqr") log(`sonar ${projectKey}: no MQR measures; trying legacy metrics`);
     }
     const toNone = (c: unknown): ComponentMeasures => componentMeasures(c, "none");
-    return { metricSet: "none", project: toNone(last?.base), files: (last?.components ?? []).map(toNone) };
+    return { metricSet: "none", project: toNone(last?.base), files: (last?.components ?? []).map((c) => toNone(c)) };
   }
 
   return {

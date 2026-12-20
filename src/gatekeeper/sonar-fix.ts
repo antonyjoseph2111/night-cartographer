@@ -96,7 +96,7 @@ export function roundVerdict(prior: Prior, round: number, testCommand: string): 
   if (gate["gate_status"] === "TIMEOUT") return { kind: "timeout" };
   const { conditions } = parseGate({ projectStatus: { conditions: gate["conditions"] ?? [] } });
   const text = (value: JsonValue | undefined): string => (typeof value === "string" ? value : "");
-  const newIssues = (Array.isArray(gate["new_issues"]) ? gate["new_issues"] : []).map(obj).map((i) => ({
+  const newIssues = (Array.isArray(gate["new_issues"]) ? gate["new_issues"] : []).map((value) => obj(value)).map((i) => ({
     rule: text(i["rule"]),
     message: text(i["message"]),
     component: text(i["component"]),
@@ -308,7 +308,7 @@ export function sonarFixSteps(job: Job, context: JobContext, deps: GatekeeperDep
           round,
           gate_status: gate.status,
           conditions: gate.conditions,
-          new_issues: gate.newIssues.map(issueSummary),
+          new_issues: gate.newIssues.map((newIssue) => issueSummary(newIssue)),
           polls: gate.polls,
         }),
       ) as JsonObject;

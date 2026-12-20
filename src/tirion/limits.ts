@@ -123,8 +123,8 @@ function durationMs(token: string, nextToken: string | undefined): number | unde
  * "retry after 120s", "Retry-After: 120".
  */
 export function resetFromText(text: string, now: number): number | undefined {
-  const tokens = text.toLowerCase().split(/\s+/).map(stripPunctuation).filter((t) => t !== "");
-  const original = text.split(/\s+/).map(stripPunctuation).filter((t) => t !== "");
+  const tokens = text.toLowerCase().split(/\s+/).map((t) => stripPunctuation(t)).filter((t) => t !== "");
+  const original = text.split(/\s+/).map((t) => stripPunctuation(t)).filter((t) => t !== "");
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i] as string;
     const next = tokens[i + 1];

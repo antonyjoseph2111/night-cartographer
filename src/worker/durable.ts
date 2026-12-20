@@ -94,7 +94,7 @@ export async function runDurably<T>(options: DurableWorkerRunOptions<T>): Promis
     },
   } as unknown as OmegaRuntime;
   const controller = new DurableRunController({ runtime, store, trace: jsonlTraceSink(join(options.dataDir, "omega-trace.jsonl")) });
-  const submitted = await controller.submitIfAbsent(WORKER_AGENT, { input: "drain the nightshift job queue" }, (records) => records.some(isLive), {
+  const submitted = await controller.submitIfAbsent(WORKER_AGENT, { input: "drain the nightshift job queue" }, (records) => records.some((record) => isLive(record)), {
     reason: "worker started",
     ...(options.metadata === undefined ? {} : { metadata: options.metadata }),
   });

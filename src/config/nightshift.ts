@@ -143,7 +143,7 @@ function parseRepo(value: unknown, index: number): RepoConfig {
 function parseRepos(value: unknown): RepoConfig[] {
   if (value === undefined || value === null) return [];
   if (!Array.isArray(value)) throw new Error("repos must be a list");
-  const repos = value.map(parseRepo);
+  const repos = value.map((entry, index) => parseRepo(entry, index));
   const names = new Set<string>();
   for (const repo of repos) {
     if (names.has(repo.name)) throw new Error(`repos: duplicate name "${repo.name}"`);

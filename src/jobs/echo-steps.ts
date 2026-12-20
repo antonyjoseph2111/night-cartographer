@@ -28,7 +28,7 @@ export function parseEffectLines(content: string): EffectLine[] {
 export function withoutEffectsOf(content: string, idempotencyKey: string): string {
   return parseEffectLines(content)
     .filter((effect) => effect.idempotencyKey !== idempotencyKey)
-    .map(formatEffectLine)
+    .map((effect) => formatEffectLine(effect))
     .join("");
 }
 

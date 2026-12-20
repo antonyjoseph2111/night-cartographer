@@ -113,6 +113,6 @@ describe("buildTirionArgs", () => {
 
 describe("retryDelayMs", () => {
   it("backs off exponentially up to 30 s", () => {
-    expect([0, 1, 2, 3, 4, 10].map(retryDelayMs)).toEqual([5000, 5000, 10000, 20000, 30000, 30000]);
+    expect([0, 1, 2, 3, 4, 10].map((attempt) => retryDelayMs(attempt))).toEqual([5000, 5000, 10000, 20000, 30000, 30000]);
   });
 });
