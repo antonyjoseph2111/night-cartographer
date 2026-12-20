@@ -49,18 +49,17 @@ if [[ -f "$RUN_STORE" ]]; then
 fi
 if [[ $HAS_LIVE_RUN -eq 0 ]]; then
   omega durable-task due-run \
-    --agent "$AGENT_FILE" \
+    --spec "$AGENT_FILE" \
     --schedule-id nightshift-nightly \
     --task-id nightshift-run \
     --cadence daily \
-    --force \
     --run-store "$RUN_STORE" \
     --json >> "$OUTPUT_LOG" 2>&1
 fi
 
 echo "== starting detached worker under systemd-inhibit"
 setsid nohup systemd-inhibit \
-  --what=idle:sleep \
+  --what=idle:sleep:handle-lid-switch \
   --who=nightshift \
   --why="Unattended overnight nightshift run" \
   --mode=block \
