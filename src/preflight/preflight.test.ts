@@ -125,14 +125,21 @@ describe("checkRequiredEnv", () => {
     expect(ok.detail).not.toContain("tok123");
     expect(ok.detail).not.toContain("ghp_secret");
 
-    const bad = checkRequiredEnv({ SONAR_HOST_URL: "ftp://bad", NIGHTSHIFT_TZ: "Mars/Nope" }, () => {
+    const bad = checkRequiredEnv({ SONAR_HOST_URL: "ftp://bad", GITHUB_API_URL: "not-a-url", NIGHTSHIFT_TZ: "Mars/Nope" }, () => {
       throw new Error("git missing");
     });
     expect(bad.ok).toBe(false);
     expect(bad.detail).toContain("SONAR_TOKEN, SONAR_ORGANIZATION, GITHUB_TOKEN");
     expect(bad.detail).toContain("SONAR_HOST_URL");
+    expect(bad.detail).toContain("GITHUB_API_URL");
     expect(bad.detail).toContain("unknown time zone");
     expect(bad.detail).toContain("git missing");
+
+    const validUrls = checkRequiredEnv(
+      { SONAR_TOKEN: "t", SONAR_ORGANIZATION: "o", GITHUB_TOKEN: "g", SONAR_HOST_URL: "https://sonar.example", GITHUB_API_URL: "http://localhost:8080" },
+      () => "/usr/bin/git",
+    );
+    expect(validUrls.ok).toBe(true);
   });
 });
 
@@ -174,11 +181,15 @@ describe("checkOmegaHomeWritable and checkDiskSpace", () => {
     }
   });
 
-  it("checks free disk space against threshold", () => {
+  it("checks free disk space against threshold and resolves existing parent paths", () => {
     expect(checkDiskSpace(".", 1024, () => 4096).ok).toBe(true);
     const low = checkDiskSpace(".", 10 * 1024 ** 3, () => 1024 ** 3);
     expect(low.ok).toBe(false);
     expect(low.detail).toContain("only 1.00 GiB free");
+    expect(checkDiskSpace(".", 1024, () => {
+      throw new Error("statfs failed");
+    }).ok).toBe(false);
+    expect(checkDiskSpace(join(tempDir(), "not-created-yet"), 1).ok).toBe(true);
   });
 });
 
@@ -263,5 +274,75 @@ describe("runPreflight", () => {
     expect(badTirion.checks.find((c) => c.name === "github")?.detail).toContain("git ls-remote failed");
     expect(badTirion.checks.find((c) => c.name === "github")?.detail).not.toContain("secret-gh-token");
     expect(badTirion.checks.find((c) => c.name === "repo-tests")?.detail).toContain("fresh clone of main failed");
+
+    const invalidCfg = await runPreflight(parsePreflightArgs([]), {
+      ...base,
+      loadConfig: () => {
+        throw new Error("bad yaml");
+      },
+    });
+    expect(invalidCfg.ok).toBe(false);
+    expect(invalidCfg.checks.find((c) => c.name === "config")?.detail).toContain("bad yaml");
+
+    const invalidAuthSonar = await runPreflight(parsePreflightArgs([]), {
+      ...base,
+      sonarFetch: async () => ({ status: 200, ok: true, text: async () => '{"valid":false}' }),
+    });
+    expect(invalidAuthSonar.checks.find((c) => c.name === "sonar")?.detail).toContain("failed authentication validation");
+
+    const archivedGh = await runPreflight(parsePreflightArgs([]), {
+      ...base,
+      githubFetch: async () => ({
+        status: 200,
+        ok: true,
+        text: async () => JSON.stringify({ archived: true, permissions: { push: true } }),
+      }),
+    });
+    expect(archivedGh.checks.find((c) => c.name === "github")?.detail).toContain("archived");
+
+    const badPullsGh = await runPreflight(parsePreflightArgs([]), {
+      ...base,
+      githubFetch: async (url) => {
+        if (url.endsWith("/pulls?state=open&per_page=1")) {
+          return { status: 403, ok: false, text: async () => '{"message":"Forbidden"}' };
+        }
+        return {
+          status: 200,
+          ok: true,
+          text: async () => JSON.stringify({ archived: false, permissions: { push: true } }),
+        };
+      },
+    });
+    expect(badPullsGh.checks.find((c) => c.name === "github")?.detail).toContain("GET pulls answered 403");
+
+    const thrownErrors = await runPreflight(parsePreflightArgs([]), {
+      ...base,
+      checkGitBin: () => {
+        throw new Error("no git");
+      },
+      runCmd: async () => {
+        throw new Error("spawn ENOENT");
+      },
+      githubFetch: async () => {
+        throw new Error("network down secret-gh-token");
+      },
+    });
+    expect(thrownErrors.checks.find((c) => c.name === "tirion-profiles")?.detail).toContain("spawn ENOENT");
+    expect(thrownErrors.checks.find((c) => c.name === "github")?.detail).toContain("git binary unavailable");
+    expect(thrownErrors.checks.find((c) => c.name === "repo-tests")?.detail).toContain("git binary unavailable");
+
+    const ghNetworkErr = await runPreflight(parsePreflightArgs([]), {
+      ...base,
+      githubFetch: async () => {
+        throw new Error("network down secret-gh-token");
+      },
+      runRepoTests: async () => {
+        throw new Error("test runner crashed secret-gh-token");
+      },
+    });
+    expect(ghNetworkErr.checks.find((c) => c.name === "github")?.detail).toContain("network down ***");
+    expect(ghNetworkErr.checks.find((c) => c.name === "github")?.detail).not.toContain("secret-gh-token");
+    expect(ghNetworkErr.checks.find((c) => c.name === "repo-tests")?.detail).toContain("test runner crashed ***");
+    expect(ghNetworkErr.checks.find((c) => c.name === "repo-tests")?.detail).not.toContain("secret-gh-token");
   });
 });

@@ -1,7 +1,7 @@
 import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { GENESIS_HASH, appendRunLog, canonicalJson, computeRunLogHash, verifyRunLogChain } from "../gatekeeper/run-log.js";
+import { GENESIS_HASH, appendRunLog, canonicalJson, computeRunLogHash, lastRunLogHash, verifyRunLogChain } from "../gatekeeper/run-log.js";
 import { runLogPath } from "../gatekeeper/sonar-fix.js";
 import { tempDir } from "../test-helpers.js";
 import { parseWorkerArgs } from "../worker/args.js";
@@ -40,7 +40,7 @@ describe("hash-chained run-log", () => {
     expect(lines[0]?.["prevHash"]).toBe(GENESIS_HASH);
     expect(lines[1]?.["prevHash"]).toBe(lines[0]?.["hash"]);
     expect(lines[2]?.["prevHash"]).toBe(lines[1]?.["hash"]);
-    expect(canonicalJson({ b: 2, a: 1, u: undefined })).toBe('{"a":1,"b":2}');
+    expect(canonicalJson({ b: 2, a: [1, undefined, { d: 4, c: 3 }], u: undefined })).toBe('{"a":[1,null,{"c":3,"d":4}],"b":2}');
     expect(computeRunLogHash({ kind: "x" }, GENESIS_HASH)).toMatch(/^[0-9a-f]{64}$/);
 
     const ok = verifyRunLogChain(file);
@@ -87,12 +87,41 @@ describe("hash-chained run-log", () => {
     expect(tamperedRes.problems.join("\n")).toContain("line 1: hash mismatch");
   });
 
-  it("reports missing or empty log files", () => {
+  it("reports missing, empty, malformed, backward-time, and broken-chain run logs", () => {
     const dir = tempDir();
     expect(verifyRunLogChain(join(dir, "missing.jsonl")).ok).toBe(false);
     const empty = join(dir, "empty.jsonl");
     writeFileSync(empty, "\n");
+    expect(lastRunLogHash(empty)).toBe(GENESIS_HASH);
     expect(verifyRunLogChain(empty).problems[0]).toContain("empty");
+
+    const broken = join(dir, "broken.jsonl");
+    writeFileSync(broken, "{not json\n[1,2]\n{\"kind\":\"step\",\"at\":\"bad\"}\n");
+    expect(lastRunLogHash(broken)).toMatch(/^[0-9a-f]{64}$/);
+    const brokenRes = verifyRunLogChain(broken, { minDurationMs: 0 });
+    expect(brokenRes.ok).toBe(false);
+    expect(brokenRes.problems).toContain("line 1: invalid JSON");
+    expect(brokenRes.problems).toContain("line 2: expected JSON object");
+    expect(brokenRes.problems).toContain("line 3: missing or invalid 'at' timestamp");
+    expect(brokenRes.problems).toContain("line 3: missing or malformed prevHash");
+    expect(brokenRes.problems).toContain("line 3: missing or malformed hash");
+
+    const swapped = join(dir, "swapped.jsonl");
+    appendRunLog(swapped, { kind: "worker-start", at: "2026-12-20T06:00:00.000Z", workerId: "w", night: "2026-12-19", recoveredJobs: [], budgetUsed: 0, budgetMax: 1 });
+    appendRunLog(swapped, { kind: "worker-end", at: "2026-12-20T01:00:00.000Z", workerId: "w", ok: true, budgetUsed: 0, budgetMax: 1 });
+    const backRes = verifyRunLogChain(swapped, { minDurationMs: 0 });
+    expect(backRes.ok).toBe(false);
+    expect(backRes.problems.join("\n")).toContain("timestamps move backward");
+
+    // Break prevHash link on line 2 while keeping valid hash for that line
+    const [l1, l2] = readFileSync(swapped, "utf8").trim().split("\n");
+    const obj2 = JSON.parse(l2!) as Record<string, unknown>;
+    const wrongPrev = "f".repeat(64);
+    const rehashed2 = { ...obj2, prevHash: wrongPrev, hash: computeRunLogHash(obj2, wrongPrev) };
+    writeFileSync(swapped, `${l1}\n${JSON.stringify(rehashed2)}\n`);
+    const prevMismatch = verifyRunLogChain(swapped, { minDurationMs: 0 });
+    expect(prevMismatch.ok).toBe(false);
+    expect(prevMismatch.problems.join("\n")).toContain("line 2: prevHash mismatch");
   });
 });
 
@@ -139,12 +168,34 @@ describe("verifyNightStores", () => {
     rmSync(join(dataDir, "journal.jsonl"));
     rmSync(join(dataDir, "durable-runs.json"));
     rmSync(join(dataDir, "omega-trace.jsonl"));
+    writeFileSync(join(dataDir, "queue.jsonl"), "");
     const manyBad = await verifyNightStores({ dataDir });
     expect(manyBad.ok).toBe(false);
     expect(manyBad.report).toContain("FAIL [omega-durable-runs]");
+    expect(manyBad.report).toContain("FAIL [work-queue]");
     expect(manyBad.report).toContain("FAIL [saga-journal]");
     expect(manyBad.report).toContain("FAIL [omega-trace]");
     expect(manyBad.report).toContain("FAIL [budget-ledger]");
+
+    // Also checks missing budget dir, replaced encrypted durable-runs store, and non-object JSONL lines
+    rmSync(join(dataDir, "budget"), { recursive: true, force: true });
+    writeFileSync(join(dataDir, "queue.jsonl"), "[1]\n");
+    writeFileSync(join(dataDir, "journal.jsonl"), "\n");
+    writeFileSync(join(dataDir, "omega-trace.jsonl"), "\n");
+    writeFileSync(join(dataDir, "durable-runs.json"), "[]\n");
+    const extraBad = await verifyNightStores({ dataDir });
+    expect(extraBad.ok).toBe(false);
+    expect(extraBad.report).toContain("FAIL [omega-durable-runs]");
+    expect(extraBad.report).toContain("line 1 is not a JSON object");
+    expect(extraBad.report).toContain("saga journal is empty");
+    expect(extraBad.report).toContain("omega trace log is empty");
+    expect(extraBad.report).toContain("missing budget directory");
+
+    // A fresh unencrypted empty store reports 0 durable runs
+    const emptyDir = tempDir();
+    writeFileSync(join(emptyDir, "durable-runs.json"), "[]\n");
+    const emptyStoreRes = await verifyNightStores({ dataDir: emptyDir });
+    expect(emptyStoreRes.report).toContain("store contains 0 durable runs");
   }, 30_000);
 
   it("parses CLI args", () => {

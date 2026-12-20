@@ -1,5 +1,3 @@
-import { parsePreflightArgs, runPreflight } from "./preflight/preflight.js";
+import { runPreflightCli } from "./cli/dispatch.js";
 
-const result = await runPreflight(parsePreflightArgs(process.argv.slice(2)));
-console.log(result.report);
-process.exitCode = result.ok ? 0 : 1;
+process.exitCode = await runPreflightCli(process.argv.slice(2));

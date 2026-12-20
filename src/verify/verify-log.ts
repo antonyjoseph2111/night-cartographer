@@ -168,7 +168,9 @@ function checkBudgetStore(budgetDir: string): StoreCheckResult {
   if (!existsSync(budgetDir) || !statSync(budgetDir).isDirectory()) {
     return { store: "budget-ledger", path: budgetDir, ok: false, detail: `missing budget directory: ${budgetDir}` };
   }
-  const files = readdirSync(budgetDir).filter((f) => f.startsWith("tirion-runs-") && f.endsWith(".jsonl")).sort();
+  const files = readdirSync(budgetDir)
+    .filter((f) => f.startsWith("tirion-runs-") && f.endsWith(".jsonl"))
+    .sort((a, b) => a.localeCompare(b));
   let total = 0;
   for (const file of files) {
     const res = validateJsonlObjects(join(budgetDir, file));
