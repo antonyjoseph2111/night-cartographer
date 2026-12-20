@@ -20,6 +20,8 @@ printf '{"type":"tirion","repo":"demo","step_id":"%s","payload":{"agent":"fixer"
   "$LIMITED_ID" "$WORK/worktree" "$WORK/task.md" > "$LIMITED_JOB"
 # Every tirion run in this drill hits a usage limit.
 export FAKE_TIRION_MODE=limited
+# Omega's durable-run store key lives here, so the drill leaves nothing outside $WORK.
+export OMEGA_HOME="${OMEGA_HOME:-$WORK/omega}"
 TIRION=(--tirion-bin "$PWD/test/fixtures/fake-tirion.sh")
 WORKER=(node dist/worker.js --data "$DATA" --log "$LOG" --step-ms "$STEP_MS" --demo-job "$JOB_ID" --exit-when-idle "${TIRION[@]}")
 
@@ -54,6 +56,8 @@ sed 's/^/   worker 1: /' "$WORK/worker1.out"
 echo "== restart worker"
 timeout 120 "${WORKER[@]}" > "$WORK/worker2.out" 2>&1 || { echo "worker 2 failed"; cat "$WORK/worker2.out"; echo FAIL; exit 1; }
 sed 's/^/   worker 2: /' "$WORK/worker2.out"
+# worker 2 must continue worker 1's Omega durable run, not start a second one
+grep -q "recovered stale durable run" "$WORK/worker2.out" || { echo "worker 2 did not recover the durable run"; echo FAIL; exit 1; }
 
 echo "== check"
 node dist/check-run.js --data "$DATA" --log "$LOG" --job "$JOB_ID" --limited-job "$LIMITED_ID"

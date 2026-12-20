@@ -42,11 +42,11 @@ describe("parseWorkerArgs", () => {
   it("reads every flag", () => {
     const argv = [
       "--data", "d", "--log", "l", "--step-ms", "0", "--poll-ms", "5", "--demo-job", "j", "--exit-when-idle",
-      "--job", "job.json", "--config", "c.yaml", "--tirion-bin", "/bin/t",
+      "--job", "job.json", "--config", "c.yaml", "--tirion-bin", "/bin/t", "--sweep", "all",
     ];
     expect(parseWorkerArgs(argv)).toEqual({
       dataDir: "d", logPath: "l", stepMs: 0, pollMs: 5, exitWhenIdle: true, demoJobId: "j",
-      jobFile: "job.json", configPath: "c.yaml", tirionBin: "/bin/t",
+      jobFile: "job.json", configPath: "c.yaml", tirionBin: "/bin/t", sweep: "all",
     });
   });
 });

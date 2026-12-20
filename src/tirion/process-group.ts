@@ -47,6 +47,10 @@ export interface RunInGroupOptions {
   readonly pidFile?: string;
   /** Aborting kills the whole process group. */
   readonly signal?: AbortSignal;
+  /** The child's whole environment; default this process's. */
+  readonly env?: NodeJS.ProcessEnv;
+  /** The child's working directory; default this process's. */
+  readonly cwd?: string;
 }
 
 /**
@@ -56,7 +60,12 @@ export interface RunInGroupOptions {
  */
 export function runInGroup(options: RunInGroupOptions): Promise<GroupRun> {
   return new Promise((resolve, reject) => {
-    const child = spawn(options.bin, [...options.args], { detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(options.bin, [...options.args], {
+      detached: true,
+      stdio: ["ignore", "pipe", "pipe"],
+      ...(options.env === undefined ? {} : { env: options.env }),
+      ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+    });
     const pgid = child.pid;
     let stdout = "";
     let stderr = "";

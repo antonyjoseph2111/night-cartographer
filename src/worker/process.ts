@@ -16,6 +16,18 @@ export type JobHandler = (job: Job, context: JobContext) => readonly SagaStep[];
 /** Prefix of the queue `defer` reason for a limited job; how a restarted worker finds the first limit. */
 export const LIMITED_REASON_PREFIX = "limited: ";
 
+/** Prefix of the queue `defer` reason for a job held back for another reason (for example a spent budget). */
+export const HELD_REASON_PREFIX = "held: ";
+
+/** Why a job must not start now, and until when. */
+export interface Hold {
+  readonly reason: string;
+  readonly until: number;
+}
+
+/** Decides, before a job's saga runs, whether to hold it back; undefined lets it run. */
+export type AdmitJob = (job: Job, now: number) => Hold | undefined;
+
 /** Default for how long a job may stay limited before its handler switches to a fallback. */
 export const DEFAULT_MAX_LIMIT_WAIT_MS = 2 * 60 * 60_000;
 
@@ -31,6 +43,8 @@ export interface ProcessDeps {
   readonly now?: () => number;
   /** A limited job never waits past `limitedSince + maxLimitWaitMs`, so its fallback starts on time. */
   readonly maxLimitWaitMs?: number;
+  /** Checked after leasing a job and before its saga runs. */
+  readonly admit?: AdmitJob;
 }
 
 export type ProcessOutcome =
@@ -38,6 +52,8 @@ export type ProcessOutcome =
   | { readonly kind: "done"; readonly jobId: string; readonly compensated: readonly string[]; readonly replayed: number }
   /** Not a failure: the job went back to the queue and runs again from `until`. */
   | { readonly kind: "limited"; readonly jobId: string; readonly reason: string; readonly until: number; readonly why: string }
+  /** Not a failure either: held back (for example by a spent budget) and back in the queue until `until`. */
+  | { readonly kind: "held"; readonly jobId: string; readonly reason: string; readonly until: number }
   | { readonly kind: "failed"; readonly jobId: string; readonly error: string };
 
 /** The saga epoch a job runs in. One epoch per job: a resumed job continues the same epoch. */
@@ -51,6 +67,8 @@ export function describeOutcome(outcome: ProcessOutcome): string {
       return `job ${outcome.jobId} done (replayed ${outcome.replayed}, compensated [${outcome.compensated.join(", ")}])`;
     case "limited":
       return `job ${outcome.jobId} limited (${outcome.reason}); waiting until ${new Date(outcome.until).toISOString()} (${outcome.why})`;
+    case "held":
+      return `job ${outcome.jobId} held (${outcome.reason}); not running it until ${new Date(outcome.until).toISOString()}`;
     case "failed":
       return `job ${outcome.jobId} failed: ${outcome.error}`;
   }
@@ -113,7 +131,17 @@ export async function processNextJob(deps: ProcessDeps): Promise<ProcessOutcome>
   };
   const now = deps.now ?? Date.now;
   const since = limitedSince(deps.queue.listEvents(), lease.item.id);
+  const hold = ({ reason, until }: Hold): ProcessOutcome => {
+    const at = now();
+    try {
+      deps.queue.defer(lease.leaseId, `${HELD_REASON_PREFIX}${reason}`, { retryInMs: Math.max(0, until - at), now: at });
+    } catch (settleError) {
+      return { kind: "failed", jobId, error: `${reason}; lease lost: ${errorMessage(settleError)}` };
+    }
+    return { kind: "held", jobId, reason, until };
+  };
   const park = (parked: StepParked): ProcessOutcome => {
+    if (!parked.countsAsLimit) return hold({ reason: parked.message, until: parked.resumeAt });
     const at = now();
     const wait = limitWait(parked, at, since, deps.maxLimitWaitMs ?? DEFAULT_MAX_LIMIT_WAIT_MS);
     try {
@@ -127,6 +155,8 @@ export async function processNextJob(deps: ProcessDeps): Promise<ProcessOutcome>
     const job = jobFromItem(lease.item);
     const handler = deps.handlers[job.type];
     if (handler === undefined) return fail(`no handler for job type ${job.type}`);
+    const held = deps.admit?.(job, now());
+    if (held !== undefined) return hold(held);
     deps.log?.(`job ${jobId} (${job.type}) leased`);
     const { receipt, compensated } = await runSaga({
       taskId: job.step_id,

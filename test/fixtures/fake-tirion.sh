@@ -3,6 +3,7 @@
 #   success  edit README.md in --cd, print a success result, exit 0
 #   conn     print a connection-lost result, exit 75
 #   flaky    exit 75 for the first FAKE_TIRION_FAIL_TIMES runs (count in FAKE_TIRION_COUNTER), then succeed
+#   nochange print a success result without editing anything, exit 0
 #   failure  print a failure result, exit 1
 #   garbage  print non-JSON, exit 0
 #   nosession print a success result without session_id, exit 0
@@ -55,6 +56,9 @@ case $mode in
     echo "Error: provider answered 429 Too Many Requests" >&2
     echo "{\"schema_version\":1,\"outcome\":{\"status\":\"failed\"},\"exit_code\":1,\"exit_classification\":\"failure\",\"session_id\":\"sess_limited\",\"error\":\"You've hit your usage limit for ${model:-this model}${resets}\"}"
     exit 1 ;;
+  nochange)
+    echo '{"schema_version":1,"outcome":{"status":"succeeded"},"exit_code":0,"exit_classification":"success","session_id":"sess_fake1234","final_text":"Nothing to change."}'
+    exit 0 ;;
   failure)
     echo '{"schema_version":1,"outcome":{"status":"failed"},"exit_code":1,"exit_classification":"failure","error":"model refused"}'
     exit 1 ;;

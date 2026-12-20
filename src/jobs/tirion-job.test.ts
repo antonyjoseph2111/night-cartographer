@@ -56,7 +56,7 @@ describe("tirion job on a usage limit", () => {
     expect(await processNextJob(deps)).toEqual({
       kind: "limited",
       jobId: "fix-1",
-      reason: "fixer: usage limit: You've hit your usage limit for sonnet",
+      reason: "fixer: usage limit: You've hit your usage limit for claude-sonnet-5-5",
       until: START + 15 * MIN,
       why: "no reset time reported, default wait",
     });
@@ -70,7 +70,7 @@ describe("tirion job on a usage limit", () => {
     advance(1);
     expect(await processNextJob(deps)).toEqual({ kind: "done", jobId: "fix-1", compensated: ["fixer"], replayed: 0 });
     expect(queue.get(item.id)?.state).toBe("done");
-    expect(models()).toEqual(["sonnet", "sonnet"]);
+    expect(models()).toEqual(["claude-sonnet-5-5", "claude-sonnet-5-5"]);
     // the limited run's half-done edit was reset before the re-run
     expect(readFileSync(join(worktree, "README.md"), "utf8")).toBe("# demo\n<!-- edited by fake tirion -->\n");
     expect(messages.filter((m) => m.includes("fallback"))).toEqual([]);
@@ -98,10 +98,10 @@ describe("tirion job on a usage limit", () => {
     advance(120 * MIN);
     expect(await processNextJob(deps)).toMatchObject({ kind: "done", jobId: "fix-1" });
     expect(queue.get(item.id)?.state).toBe("done");
-    expect(models()).toEqual(["sonnet", "gemini-flash-latest"]);
+    expect(models()).toEqual(["claude-sonnet-5-5", "gemini-flash-latest"]);
     expect(messages).toContain(
       "job fix-1 limited since 2026-12-20T03:00:00.000Z (120 min, max wait 120 min): " +
-        "running fixer on fallback model google/gemini-flash-latest instead of claude-plan/sonnet",
+        "running fixer on fallback model google/gemini-flash-latest instead of claude-plan/claude-sonnet-5-5",
     );
   });
 
@@ -113,7 +113,7 @@ describe("tirion job on a usage limit", () => {
     expect(await processNextJob(deps)).toMatchObject({ kind: "limited", until: START + 40 * MIN });
     advance(20 * MIN);
     expect(await processNextJob(deps)).toMatchObject({ kind: "limited", until: START + 60 * MIN });
-    expect(models()).toEqual(["sonnet", "sonnet", "sonnet"]);
+    expect(models()).toEqual(["claude-sonnet-5-5", "claude-sonnet-5-5", "claude-sonnet-5-5"]);
   });
 
   it("a fallback that is also limited waits again instead of spinning", async () => {
@@ -173,7 +173,7 @@ describe("selectModel", () => {
   it("switches to the fallback at the max wait, not before", () => {
     const at = (limitedFor: number | undefined) =>
       selectModel(DEFAULT_CONFIG, "mapper", { now: START, limitedSince: limitedFor === undefined ? undefined : START - limitedFor });
-    expect(at(undefined)).toEqual({ choice: { profile: "claude-plan", model: "haiku" }, fallback: false });
+    expect(at(undefined)).toEqual({ choice: { profile: "claude-plan", model: "claude-haiku-5-5" }, fallback: false });
     expect(at(120 * MIN - 1).fallback).toBe(false);
     expect(at(120 * MIN)).toEqual({ choice: { profile: "google", model: "gemini-flash-latest" }, fallback: true });
   });
