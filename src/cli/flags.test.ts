@@ -35,18 +35,26 @@ describe("parseWorkerArgs", () => {
       stepMs: 2000,
       pollMs: 500,
       exitWhenIdle: false,
+      configPath: "nightshift.yaml",
     });
   });
 
   it("reads every flag", () => {
-    const argv = ["--data", "d", "--log", "l", "--step-ms", "0", "--poll-ms", "5", "--demo-job", "j", "--exit-when-idle"];
-    expect(parseWorkerArgs(argv)).toEqual({ dataDir: "d", logPath: "l", stepMs: 0, pollMs: 5, exitWhenIdle: true, demoJobId: "j" });
+    const argv = [
+      "--data", "d", "--log", "l", "--step-ms", "0", "--poll-ms", "5", "--demo-job", "j", "--exit-when-idle",
+      "--job", "job.json", "--config", "c.yaml", "--tirion-bin", "/bin/t",
+    ];
+    expect(parseWorkerArgs(argv)).toEqual({
+      dataDir: "d", logPath: "l", stepMs: 0, pollMs: 5, exitWhenIdle: true, demoJobId: "j",
+      jobFile: "job.json", configPath: "c.yaml", tirionBin: "/bin/t",
+    });
   });
 });
 
 describe("parseRunCheckArgs", () => {
   it("needs --data and --job", () => {
     expect(parseRunCheckArgs(["--data", "d", "--job", "j"])).toEqual({ dataDir: "d", logPath: "d/effects.jsonl", jobId: "j" });
+    expect(parseRunCheckArgs(["--data", "d", "--job", "j", "--limited-job", "t"])).toMatchObject({ limitedJobId: "t" });
     expect(() => parseRunCheckArgs(["--data", "d"])).toThrow("--job is required");
   });
 });

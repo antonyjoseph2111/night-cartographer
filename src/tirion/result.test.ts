@@ -53,6 +53,30 @@ describe("decideTirionOutcome", () => {
   });
 });
 
+describe("decideTirionOutcome on a usage limit", () => {
+  const now = Date.parse("2026-12-20T03:00:00Z");
+
+  it("classifies a limit as limited, not failed", () => {
+    expect(decideTirionOutcome({ ...exit(1, '{"error":"usage limit reached; try again in 10 minutes"}') }, now)).toEqual({
+      kind: "limited",
+      reason: "usage limit reached; try again in 10 minutes",
+      resetAt: now + 600_000,
+    });
+  });
+
+  it("reads the limit from stderr, and prefers it over an exit-75 retry", () => {
+    expect(decideTirionOutcome({ ...exit(75, '{"error":"provider unreachable"}'), stderr: "HTTP 429 Too Many Requests" }, now)).toEqual({
+      kind: "limited",
+      reason: "HTTP 429 Too Many Requests",
+      resetAt: undefined,
+    });
+  });
+
+  it("leaves an ordinary failure failed", () => {
+    expect(decideTirionOutcome({ ...exit(1, '{"error":"model refused"}'), stderr: "boom" }, now).kind).toBe("failed");
+  });
+});
+
 describe("toStepResult", () => {
   it("journals the fields a repair round needs", () => {
     const result = { exitCode: 0, exitClassification: "success", sessionId: "s", finalText: null };

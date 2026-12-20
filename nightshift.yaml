@@ -1,0 +1,18 @@
+# Night-cartographer settings.
+
+# The Tirion provider profile and model each agent runs on
+# (passed as --build-provider-profile and --build-base-model).
+models:
+  fixer: { profile: claude-plan, model: sonnet }
+  mapper: { profile: claude-plan, model: haiku }
+  verifier: { profile: claude-plan, model: haiku }
+  reporter: { profile: claude-plan, model: haiku }
+  # Used for a job that has waited on a usage limit longer than limits.max_wait_minutes.
+  fallback: { profile: google, model: gemini-flash-latest }
+
+# A job that hits a usage or rate limit goes back to the queue instead of failing.
+limits:
+  # Wait at most this long for the limit to reset, then run on models.fallback.
+  max_wait_minutes: 120
+  # How long to wait when Tirion does not say when the limit resets.
+  default_wait_minutes: 15

@@ -1,4 +1,5 @@
 import type { JsonObject, JsonValue } from "@future-agi/omega-core";
+import { detectLimit } from "./limits.js";
 
 /** Tirion exit code for "connection lost": the provider was unreachable; the same command is safe to run again. */
 export const TIRION_EXIT_RETRYABLE = 75;
@@ -14,12 +15,15 @@ export interface TirionResult {
 export type TirionDecision =
   | { readonly kind: "succeeded"; readonly result: TirionResult }
   | { readonly kind: "retry"; readonly reason: string }
+  /** Stopped by a provider usage or rate limit: not a failure, the job waits and runs again. */
+  | { readonly kind: "limited"; readonly reason: string; readonly resetAt: number | undefined }
   | { readonly kind: "failed"; readonly reason: string };
 
 export interface ProcessExit {
   readonly exitCode: number | null;
   readonly signal: string | null;
   readonly stdout: string;
+  readonly stderr?: string;
 }
 
 function isObject(value: unknown): value is JsonObject {
@@ -43,10 +47,16 @@ export function parseResultJson(stdout: string): JsonObject | undefined {
   return undefined;
 }
 
-/** Decides what a finished Tirion process means: success, safe retry (exit 75), or failure. */
-export function decideTirionOutcome(exit: ProcessExit): TirionDecision {
+/**
+ * Decides what a finished Tirion process means: success, a usage/rate limit (checked before exit 75,
+ * since a limit that outlasted Tirion's own retries can surface as a lost connection), safe retry
+ * (exit 75), or failure.
+ */
+export function decideTirionOutcome(exit: ProcessExit, now: number = Date.now()): TirionDecision {
   const json = parseResultJson(exit.stdout);
   const detail = (json && stringField(json, "error")) ?? "no error message";
+  const limit = detectLimit({ exitCode: exit.exitCode, json, stderr: exit.stderr ?? "" }, now);
+  if (limit !== undefined) return { kind: "limited", reason: limit.reason, resetAt: limit.resetAt };
   if (exit.exitCode === TIRION_EXIT_RETRYABLE) return { kind: "retry", reason: `tirion lost its connection (exit 75): ${detail}` };
   if (exit.exitCode === null) return { kind: "failed", reason: `tirion was killed by ${exit.signal ?? "an unknown signal"}` };
   if (exit.exitCode !== 0) return { kind: "failed", reason: `tirion exited ${exit.exitCode}: ${detail}` };

@@ -1,11 +1,23 @@
-import type { OmegaDurableTaskJournalStore, WorkQueue } from "@future-agi/omega-core";
+import type { OmegaDurableTaskJournalStore, WorkQueue, WorkQueueEvent } from "@future-agi/omega-core";
 import { jobFromItem, type Job } from "../jobs/job.js";
 import { JOB_LEASE_MS } from "../jobs/queue.js";
-import { runSaga, type SagaStep } from "../saga/saga.js";
+import { StepParked, runSaga, type SagaStep } from "../saga/saga.js";
 import { heartbeatIntervalMs, startHeartbeat, type HeartbeatTimers } from "./heartbeat.js";
 
+export interface JobContext {
+  readonly now: number;
+  /** When the job was first sent back to the queue on a usage limit (epoch ms), if it ever was. */
+  readonly limitedSince: number | undefined;
+}
+
 /** Builds the saga steps for one job type. */
-export type JobHandler = (job: Job) => readonly SagaStep[];
+export type JobHandler = (job: Job, context: JobContext) => readonly SagaStep[];
+
+/** Prefix of the queue `defer` reason for a limited job; how a restarted worker finds the first limit. */
+export const LIMITED_REASON_PREFIX = "limited: ";
+
+/** Default for how long a job may stay limited before its handler switches to a fallback. */
+export const DEFAULT_MAX_LIMIT_WAIT_MS = 2 * 60 * 60_000;
 
 export interface ProcessDeps {
   readonly queue: WorkQueue;
@@ -16,11 +28,16 @@ export interface ProcessDeps {
   /** How often to renew a running job's lease. Defaults to a third of the job lease. */
   readonly heartbeatMs?: number;
   readonly timers?: HeartbeatTimers;
+  readonly now?: () => number;
+  /** A limited job never waits past `limitedSince + maxLimitWaitMs`, so its fallback starts on time. */
+  readonly maxLimitWaitMs?: number;
 }
 
 export type ProcessOutcome =
   | { readonly kind: "idle" }
   | { readonly kind: "done"; readonly jobId: string; readonly compensated: readonly string[]; readonly replayed: number }
+  /** Not a failure: the job went back to the queue and runs again from `until`. */
+  | { readonly kind: "limited"; readonly jobId: string; readonly reason: string; readonly until: number; readonly why: string }
   | { readonly kind: "failed"; readonly jobId: string; readonly error: string };
 
 /** The saga epoch a job runs in. One epoch per job: a resumed job continues the same epoch. */
@@ -32,9 +49,37 @@ export function describeOutcome(outcome: ProcessOutcome): string {
       return "idle";
     case "done":
       return `job ${outcome.jobId} done (replayed ${outcome.replayed}, compensated [${outcome.compensated.join(", ")}])`;
+    case "limited":
+      return `job ${outcome.jobId} limited (${outcome.reason}); waiting until ${new Date(outcome.until).toISOString()} (${outcome.why})`;
     case "failed":
       return `job ${outcome.jobId} failed: ${outcome.error}`;
   }
+}
+
+/** When an item was first deferred on a usage limit, read from the queue's durable event log. */
+export function limitedSince(events: readonly WorkQueueEvent[], itemId: string): number | undefined {
+  let first: number | undefined;
+  for (const event of events) {
+    if (event.itemId !== itemId || event.type !== "rescheduled" || !event.error?.startsWith(LIMITED_REASON_PREFIX)) continue;
+    if (first === undefined || event.at < first) first = event.at;
+  }
+  return first;
+}
+
+export interface LimitWait {
+  readonly until: number;
+  readonly why: string;
+}
+
+/**
+ * When a parked job runs again: at the step's resume time, but no later than the end of its max limit
+ * wait (counted from its first limit) while that end is still ahead.
+ */
+export function limitWait(parked: StepParked, now: number, since: number | undefined, maxWaitMs: number): LimitWait {
+  const { resumeAt, resumeNote } = parked;
+  const deadline = (since ?? now) + maxWaitMs;
+  if (deadline > now && resumeAt > deadline) return { until: deadline, why: "max limit wait ends then; runs on the fallback model" };
+  return { until: Math.max(now, resumeAt), why: resumeNote };
 }
 
 function errorMessage(error: unknown): string {
@@ -43,7 +88,8 @@ function errorMessage(error: unknown): string {
 
 /**
  * Leases the next job, runs its saga and settles the lease. Failures are permanent for now: a
- * failed journal step cannot be re-run under the same epoch.
+ * failed journal step cannot be re-run under the same epoch. A parked step (a usage limit) is not a
+ * failure: the job goes back to the queue, without using a retry, until it can run again.
  */
 export async function processNextJob(deps: ProcessDeps): Promise<ProcessOutcome> {
   const lease = deps.queue.lease(deps.workerId);
@@ -65,6 +111,18 @@ export async function processNextJob(deps: ProcessDeps): Promise<ProcessOutcome>
     }
     return { kind: "failed", jobId, error };
   };
+  const now = deps.now ?? Date.now;
+  const since = limitedSince(deps.queue.listEvents(), lease.item.id);
+  const park = (parked: StepParked): ProcessOutcome => {
+    const at = now();
+    const wait = limitWait(parked, at, since, deps.maxLimitWaitMs ?? DEFAULT_MAX_LIMIT_WAIT_MS);
+    try {
+      deps.queue.defer(lease.leaseId, `${LIMITED_REASON_PREFIX}${parked.message}`, { retryInMs: wait.until - at, now: at });
+    } catch (settleError) {
+      return { kind: "failed", jobId, error: `${parked.message}; lease lost: ${errorMessage(settleError)}` };
+    }
+    return { kind: "limited", jobId, reason: parked.message, until: wait.until, why: wait.why };
+  };
   try {
     const job = jobFromItem(lease.item);
     const handler = deps.handlers[job.type];
@@ -73,7 +131,7 @@ export async function processNextJob(deps: ProcessDeps): Promise<ProcessOutcome>
     const { receipt, compensated } = await runSaga({
       taskId: job.step_id,
       epochId: JOB_EPOCH_ID,
-      steps: handler(job),
+      steps: handler(job, { now: now(), limitedSince: since }),
       journal: deps.journal,
     });
     if (receipt.status !== "succeeded") {
@@ -83,7 +141,7 @@ export async function processNextJob(deps: ProcessDeps): Promise<ProcessOutcome>
     deps.queue.complete(lease.leaseId, { result: { steps: receipt.counts.total, replayed, compensated: [...compensated] } });
     return { kind: "done", jobId, compensated, replayed };
   } catch (error) {
-    return fail(errorMessage(error));
+    return error instanceof StepParked ? park(error) : fail(errorMessage(error));
   } finally {
     heartbeat.stop();
   }
