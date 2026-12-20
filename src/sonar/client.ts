@@ -39,9 +39,34 @@ export interface SonarClientOptions {
   readonly log?: (message: string) => void;
 }
 
+/**
+ * Which analysis the gate must come from. After a push to an already-analysed PR, the old gate is still
+ * there until the new analysis lands; with these set, only an analysis of `commitSha` (when Sonar reports
+ * the commit) or one dated at or after `analyzedAfter` (epoch ms) counts.
+ */
+export interface PrGateOptions extends Partial<PollOptions> {
+  readonly commitSha?: string;
+  readonly analyzedAfter?: number;
+}
+
 export interface SonarClient {
   sweep(projectKey: string): Promise<SonarSnapshot>;
-  prGate(projectKey: string, prNumber: number, poll?: Partial<PollOptions>): Promise<PrGateResult>;
+  prGate(projectKey: string, prNumber: number, options?: PrGateOptions): Promise<PrGateResult>;
+}
+
+/**
+ * Whether `api/project_pull_requests/list` shows an analysis of PR `pullRequest` recent enough for
+ * `expect`: the same commit when Sonar reports one, else an analysis date at or after `analyzedAfter`.
+ */
+export function prAnalysisFresh(body: unknown, pullRequest: string, expect: Pick<PrGateOptions, "commitSha" | "analyzedAfter">): boolean {
+  const entry = asArray(asRecord(body)["pullRequests"]).map(asRecord).find((pr) => pr["key"] === pullRequest);
+  if (entry === undefined) return false;
+  const sha = asRecord(entry["commit"])["sha"];
+  if (expect.commitSha !== undefined && typeof sha === "string") return sha === expect.commitSha;
+  if (expect.analyzedAfter === undefined) return expect.commitSha === undefined;
+  const date = entry["analysisDate"];
+  const at = typeof date === "string" ? Date.parse(date) : Number.NaN;
+  return Number.isFinite(at) && at >= expect.analyzedAfter;
 }
 
 /** Fetches every page of a search: stops at `total`, an empty page, or the 10,000-result cap. */
@@ -159,19 +184,30 @@ export function createSonarClient(options: SonarClientOptions): SonarClient {
       };
     },
 
-    async prGate(projectKey, prNumber, pollOverrides) {
+    async prGate(projectKey, prNumber, gateOptions = {}) {
+      const { commitSha, analyzedAfter, ...pollOverrides } = gateOptions;
       const poll: PollOptions = { ...DEFAULT_POLL, ...options.poll, ...pollOverrides };
       const pullRequest = String(prNumber);
+      const needsFresh = commitSha !== undefined || analyzedAfter !== undefined;
+      const fresh = async (): Promise<boolean> => {
+        if (!needsFresh) return true;
+        const body = await http.get("api/project_pull_requests/list", { project: projectKey });
+        const ok = prAnalysisFresh(body, pullRequest, { ...(commitSha === undefined ? {} : { commitSha }), ...(analyzedAfter === undefined ? {} : { analyzedAfter }) });
+        if (!ok) log(`sonar ${projectKey} PR ${pullRequest}: latest push not analysed yet; waiting`);
+        return ok;
+      };
       const started = now();
       let delay = poll.initialDelayMs;
       for (let polls = 1; ; polls++) {
         let status: "OK" | "ERROR" | undefined;
         let conditions: PrGateResult["conditions"] = [];
         try {
-          const gate = parseGate(await http.get("api/qualitygates/project_status", { projectKey, pullRequest }));
+          const gate = (await fresh())
+            ? parseGate(await http.get("api/qualitygates/project_status", { projectKey, pullRequest }))
+            : { status: undefined, conditions: [], stale: true };
           status = gateOutcome(gate.status);
           conditions = gate.conditions;
-          if (status === undefined) log(`sonar ${projectKey} PR ${pullRequest}: gate status ${gate.status ?? "missing"}; waiting`);
+          if (status === undefined && !("stale" in gate)) log(`sonar ${projectKey} PR ${pullRequest}: gate status ${gate.status ?? "missing"}; waiting`);
         } catch (error) {
           if (!isPending(error)) throw error;
           log(`sonar ${projectKey} PR ${pullRequest}: ${(error as Error).message}; waiting`);

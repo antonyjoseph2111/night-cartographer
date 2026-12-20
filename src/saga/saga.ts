@@ -44,6 +44,11 @@ export class StepParked extends Error {
     readonly resumeAt: number,
     /** Says where `resumeAt` came from, for the log. */
     readonly resumeNote = "step asked to wait",
+    /**
+     * True for a provider usage limit (the worker caps the wait and later switches to a fallback model);
+     * false for any other wait, such as a spent budget, which simply waits until `resumeAt`.
+     */
+    readonly countsAsLimit = true,
   ) {
     super(message);
     this.name = "StepParked";

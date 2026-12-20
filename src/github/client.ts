@@ -1,0 +1,130 @@
+import { trimTrailingSlashes } from "../sonar/strings.js";
+
+/** The slice of `fetch` the GitHub client uses; the global `fetch` fits it, tests pass a fake. */
+export type HttpFetch = (
+  url: string,
+  init: {
+    readonly method: string;
+    readonly headers: Record<string, string>;
+    readonly body?: string;
+    readonly signal?: AbortSignal;
+  },
+) => Promise<{ readonly status: number; readonly ok: boolean; text(): Promise<string> }>;
+
+export const GITHUB_API_URL = "https://api.github.com";
+
+export interface PullRequest {
+  readonly number: number;
+  readonly url: string;
+  readonly state: string;
+  readonly head: string;
+}
+
+/** A non-2xx answer. Names the method, path and status; never the token. */
+export class GitHubApiError extends Error {
+  constructor(
+    readonly status: number,
+    readonly method: string,
+    readonly path: string,
+    detail: string,
+  ) {
+    super(`github ${method} ${path} answered ${status}${detail ? `: ${detail}` : ""}`);
+    this.name = "GitHubApiError";
+  }
+}
+
+export interface GitHubClient {
+  /** The open PR from `branch` (in the same repo), if there is one. */
+  findOpenPullRequest(repo: string, branch: string): Promise<PullRequest | undefined>;
+  createPullRequest(repo: string, input: { title: string; head: string; base: string; body: string }): Promise<PullRequest>;
+  closePullRequest(repo: string, prNumber: number): Promise<void>;
+  /** Comment bodies on a PR, oldest first (first 100). */
+  listComments(repo: string, prNumber: number): Promise<string[]>;
+  addComment(repo: string, prNumber: number, body: string): Promise<void>;
+}
+
+export interface GitHubConfig {
+  readonly token: string;
+  readonly apiUrl?: string;
+}
+
+/** Reads GITHUB_TOKEN (and optional GITHUB_API_URL). The error names the variable, never a value. */
+export function loadGitHubConfig(env: Readonly<Record<string, string | undefined>>): GitHubConfig {
+  const token = env["GITHUB_TOKEN"]?.trim();
+  if (!token) throw new Error("GITHUB_TOKEN is not set");
+  const apiUrl = env["GITHUB_API_URL"]?.trim();
+  return apiUrl ? { token, apiUrl } : { token };
+}
+
+/** GitHub error bodies hold `message`; anything else is cut. The token is masked if echoed. */
+export function githubErrorDetail(body: string, token: string): string {
+  let detail = body.slice(0, 200);
+  try {
+    const parsed = JSON.parse(body) as { message?: unknown; errors?: { message?: unknown }[] };
+    const parts = [parsed.message, ...(parsed.errors ?? []).map((e) => e.message)].filter((m): m is string => typeof m === "string");
+    if (parts.length > 0) detail = parts.join("; ");
+  } catch {
+    // not JSON: keep the raw prefix
+  }
+  return token ? detail.split(token).join("***") : detail;
+}
+
+const splitRepo = (repo: string): [string, string] => {
+  const [owner = "", name = ""] = repo.split("/");
+  return [owner, name];
+};
+
+function toPullRequest(value: unknown): PullRequest {
+  const record = (value ?? {}) as { number?: unknown; html_url?: unknown; state?: unknown; head?: { ref?: unknown } };
+  if (typeof record.number !== "number") throw new Error("github: pull request without a number");
+  return {
+    number: record.number,
+    url: typeof record.html_url === "string" ? record.html_url : "",
+    state: typeof record.state === "string" ? record.state : "",
+    head: typeof record.head?.ref === "string" ? record.head.ref : "",
+  };
+}
+
+const realFetch: HttpFetch = (url, init) => fetch(url, init);
+
+export function createGitHubClient(config: GitHubConfig, fetchImpl: HttpFetch = realFetch): GitHubClient {
+  const base = trimTrailingSlashes(config.apiUrl ?? GITHUB_API_URL);
+  const headers = {
+    Authorization: `Bearer ${config.token}`,
+    Accept: "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+    "Content-Type": "application/json",
+  };
+  async function call(method: string, path: string, body?: object): Promise<unknown> {
+    const response = await fetchImpl(`${base}${path}`, {
+      method,
+      headers,
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    const text = await response.text();
+    if (!response.ok) throw new GitHubApiError(response.status, method, path.split("?")[0] ?? path, githubErrorDetail(text, config.token));
+    return text === "" ? undefined : (JSON.parse(text) as unknown);
+  }
+  return {
+    async findOpenPullRequest(repo, branch) {
+      const [owner] = splitRepo(repo);
+      const head = encodeURIComponent(`${owner}:${branch}`);
+      const pulls = await call("GET", `/repos/${repo}/pulls?state=open&head=${head}&per_page=10`);
+      const first = Array.isArray(pulls) ? pulls[0] : undefined;
+      return first === undefined ? undefined : toPullRequest(first);
+    },
+    async createPullRequest(repo, input) {
+      return toPullRequest(await call("POST", `/repos/${repo}/pulls`, input));
+    },
+    async closePullRequest(repo, prNumber) {
+      await call("PATCH", `/repos/${repo}/pulls/${prNumber}`, { state: "closed" });
+    },
+    async listComments(repo, prNumber) {
+      const comments = await call("GET", `/repos/${repo}/issues/${prNumber}/comments?per_page=100`);
+      return (Array.isArray(comments) ? comments : []).flatMap((c: { body?: unknown }) => (typeof c?.body === "string" ? [c.body] : []));
+    },
+    async addComment(repo, prNumber, body) {
+      await call("POST", `/repos/${repo}/issues/${prNumber}/comments`, { body });
+    },
+  };
+}

@@ -1,0 +1,382 @@
+import { existsSync, mkdirSync, rmSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { JsonObject, JsonValue } from "@future-agi/omega-core";
+import { describeModel, repoNamed, type NightshiftConfig, type RepoConfig } from "../config/nightshift.js";
+import type { GitHubClient } from "../github/client.js";
+import type { Job } from "../jobs/job.js";
+import { selectModel } from "../jobs/tirion-job.js";
+import { StepParked, type SagaStep } from "../saga/saga.js";
+import type { PrGateOptions, SonarClient } from "../sonar/client.js";
+import { parseGate, parseIssue } from "../sonar/parse.js";
+import { topIssues } from "../sonar/top-issues.js";
+import type { SonarIssue } from "../sonar/types.js";
+import { killRecordedGroup, pidFilePath } from "../tirion/process-group.js";
+import type { TirionRunner } from "../tirion/runner.js";
+import { tirionStep } from "../tirion/step.js";
+import type { JobContext } from "../worker/process.js";
+import { nextNightStart, type TirionBudget } from "./budget.js";
+import { commitAll, ensureClone, ensureWorktree, headSha, pushBranch, resetTo, runTests, type GitContext } from "./git.js";
+import { fixPrompt, repairPrompt, type RepairFeedback } from "./prompt.js";
+import { latest, withRunLog } from "./run-log.js";
+
+export const SONAR_SWEEP_TYPE = "sonar-sweep";
+export const SONAR_FIX_TYPE = "sonar-fix";
+
+/** Marks nightshift's closing comment, so a restarted job never posts it twice. */
+export const REJECTED_MARKER = "<!-- nightshift:rejected-by-gate -->";
+
+export const runLogPath = (dataDir: string): string => join(dataDir, "run-log.jsonl");
+
+/** File-name and ref safe: anything but letters, digits, `.`, `_` and `-` becomes `_`. */
+export const safeId = (value: string): string => value.replace(/[^A-Za-z0-9._-]/g, "_");
+
+export const branchFor = (issueKey: string): string => `nightshift/sonar-${safeId(issueKey)}`;
+
+export const sweepJob = (repo: string, night: string): Job => ({
+  type: SONAR_SWEEP_TYPE,
+  repo,
+  step_id: `sonar-sweep:${repo}:${night}`,
+  payload: {},
+});
+
+/** One fix job per (repo, issue key): the queue dedupes on the step id, so a re-sweep never adds a second. */
+export const fixJob = (repo: string, issue: SonarIssue): Job => ({
+  type: SONAR_FIX_TYPE,
+  repo,
+  step_id: `sonar-fix:${repo}:${issue.key}`,
+  payload: { issue: JSON.parse(JSON.stringify(issue)) as JsonObject },
+});
+
+export interface GatekeeperDeps {
+  readonly config: NightshiftConfig;
+  readonly dataDir: string;
+  /** Created on first use, so a night without sonar jobs needs no Sonar token. */
+  readonly sonar: () => SonarClient;
+  readonly github: () => GitHubClient;
+  /** For git over HTTPS to github.com; never logged, passed to git in its environment. */
+  readonly githubToken: () => string | undefined;
+  readonly budget: TirionBudget;
+  readonly enqueue: (job: Job) => { readonly deduped: boolean };
+  readonly tirionBin?: string;
+  readonly tirionRunner?: TirionRunner;
+  readonly gatePoll?: PrGateOptions;
+  readonly testTimeoutMs?: number;
+  readonly sleep?: (ms: number) => Promise<void>;
+  readonly now?: () => number;
+  readonly log?: (message: string) => void;
+}
+
+// ---- reading earlier rounds from the journal ----
+
+type Prior = Readonly<Record<string, JsonValue>>;
+
+const obj = (value: JsonValue | undefined): JsonObject =>
+  typeof value === "object" && value !== null && !Array.isArray(value) ? value : {};
+
+const skipped = (value: JsonValue | undefined): boolean => value === undefined || obj(value)["skipped"] === true;
+
+export type RoundVerdict =
+  | { readonly kind: "skipped" }
+  | { readonly kind: "passed" }
+  | { readonly kind: "timeout" }
+  | { readonly kind: "failed"; readonly feedback: RepairFeedback };
+
+/** How round `round` ended, from the journaled results of its fix, test and gate steps. */
+export function roundVerdict(prior: Prior, round: number, testCommand: string): RoundVerdict {
+  if (skipped(prior[`fix-${round}`])) return { kind: "skipped" };
+  const test = obj(prior[`test-${round}`]);
+  if (test["no_change"] === true) return { kind: "failed", feedback: { kind: "no_change" } };
+  if (test["passed"] !== true) {
+    const exitCode = typeof test["exit_code"] === "number" ? test["exit_code"] : -1;
+    const outputTail = typeof test["output_tail"] === "string" ? test["output_tail"] : "";
+    return { kind: "failed", feedback: { kind: "tests", testCommand, exitCode, outputTail } };
+  }
+  const gate = obj(prior[`gate-${round}`]);
+  if (gate["gate_status"] === "OK") return { kind: "passed" };
+  if (gate["gate_status"] === "TIMEOUT") return { kind: "timeout" };
+  const { conditions } = parseGate({ projectStatus: { conditions: gate["conditions"] ?? [] } });
+  const text = (value: JsonValue | undefined): string => (typeof value === "string" ? value : "");
+  const newIssues = (Array.isArray(gate["new_issues"]) ? gate["new_issues"] : []).map(obj).map((i) => ({
+    rule: text(i["rule"]),
+    message: text(i["message"]),
+    component: text(i["component"]),
+    path: typeof i["path"] === "string" ? i["path"] : undefined,
+    line: typeof i["line"] === "number" ? i["line"] : undefined,
+  }));
+  return { kind: "failed", feedback: { kind: "gate", conditions, newIssues } };
+}
+
+/** The last round that ran (its fix step was not skipped). */
+export function lastRound(prior: Prior, rounds: number): number {
+  let last = 0;
+  for (let r = 0; r <= rounds; r++) if (!skipped(prior[`fix-${r}`])) last = r;
+  return last;
+}
+
+// ---- the steps ----
+
+const SKIPPED = (round: number): JsonObject => ({ skipped: true, round });
+
+const issueSummary = (issue: SonarIssue): JsonObject =>
+  JSON.parse(JSON.stringify({ rule: issue.rule, message: issue.message, path: issue.path, line: issue.line, component: issue.component })) as JsonObject;
+
+function prBody(issue: SonarIssue): string {
+  return [
+    `Fixes SonarQube issue \`${issue.key}\` (rule \`${issue.rule}\`) at \`${issue.path ?? issue.component}${issue.line === undefined ? "" : `:${issue.line}`}\`:`,
+    "",
+    `> ${issue.message}`,
+    "",
+    "Opened by nightshift. It is never merged automatically; the SonarQube quality gate decides whether it stays open.",
+  ].join("\n");
+}
+
+function closingComment(rounds: number, verdict: RoundVerdict): string {
+  const why =
+    verdict.kind === "failed" && verdict.feedback.kind === "gate"
+      ? [
+          "the SonarQube quality gate still fails.",
+          "",
+          "Failing conditions:",
+          ...verdict.feedback.conditions.filter((c) => c.status === "ERROR").map((c) => `- \`${c.metricKey}\`: ${c.actualValue ?? "?"} (${c.comparator ?? "?"} ${c.errorThreshold ?? "?"})`),
+          ...(verdict.feedback.newIssues.length === 0
+            ? []
+            : ["", "New issues:", ...verdict.feedback.newIssues.map((i) => `- \`${i.rule}\` at \`${i.path ?? i.component}${i.line === undefined ? "" : `:${i.line}`}\`: ${i.message}`)]),
+        ]
+      : ["the last repair round did not pass the tests, after the quality gate had failed."];
+  return [
+    REJECTED_MARKER,
+    `Closing: rejected by the quality gate. After ${rounds} repair round${rounds === 1 ? "" : "s"}, ${why[0]}`,
+    ...why.slice(1),
+    "",
+    "The branch is kept for review.",
+  ].join("\n");
+}
+
+/** The saga of a sonar-fix job: worktree, then fix, test, pr and gate for each round, then done. */
+export function sonarFixSteps(job: Job, context: JobContext, deps: GatekeeperDeps): SagaStep[] {
+  const { config, dataDir } = deps;
+  const now = deps.now ?? Date.now;
+  const log = deps.log ?? (() => undefined);
+  const repo: RepoConfig = repoNamed(config, job.repo);
+  const issue = parseIssue(job.payload["issue"]);
+  if (issue === undefined) throw new Error(`sonar-fix job ${job.step_id}: payload.issue is not a Sonar issue`);
+  const id = safeId(job.step_id);
+  const clonePath = join(dataDir, "repos", safeId(repo.name));
+  const worktree = join(dataDir, "worktrees", id);
+  const stateDir = join(dataDir, "tirion");
+  const branch = branchFor(issue.key);
+  const rounds = config.sonarFix.maxRepairRounds;
+  const gitContext = (): GitContext => ({ remoteUrl: repo.cloneUrl, token: deps.githubToken() });
+  const shouldRun = (prior: Prior, round: number): boolean =>
+    round === 0 ? true : roundVerdict(prior, round - 1, repo.testCommand).kind === "failed";
+
+  const worktreeStep: SagaStep = {
+    stepId: "worktree",
+    run: async () => {
+      await ensureClone(clonePath, repo.defaultBranch, gitContext());
+      const { created } = await ensureWorktree(clonePath, worktree, branch, repo.defaultBranch);
+      return { branch, worktree, base: await headSha(worktree), created };
+    },
+    compensate: () => undefined,
+  };
+
+  const stateFile = (key: string, kind: "base" | "budget") => join(stateDir, `${safeId(key)}.${kind}`);
+
+  const fixStep = (round: number): SagaStep => ({
+    stepId: `fix-${round}`,
+    run: async ({ stepId, idempotencyKey, priorResults = {} }) => {
+      if (!shouldRun(priorResults, round)) return SKIPPED(round);
+      mkdirSync(stateDir, { recursive: true });
+      // The round's starting commit, kept across restarts so compensation can return to it.
+      const baseFile = stateFile(idempotencyKey, "base");
+      if (!existsSync(baseFile)) writeFileSync(baseFile, await headSha(worktree));
+      const base = readFileSync(baseFile, "utf8").trim();
+      // One budget unit per round, taken once even if the round is re-run after a restart.
+      const budgetFile = stateFile(idempotencyKey, "budget");
+      if (!existsSync(budgetFile)) {
+        if (!(await deps.budget.take(`${job.step_id} ${stepId}`))) {
+          throw new StepParked(
+            `${stepId}: spend budget reached (${deps.budget.used()}/${deps.budget.max} tirion runs tonight, ${deps.budget.night})`,
+            nextNightStart(now()),
+            "spend budget reached; waits for the next night",
+            false,
+          );
+        }
+        writeFileSync(budgetFile, "");
+      }
+      const { choice, fallback } = selectModel(config, "fixer", context);
+      if (fallback) log(`job ${job.step_id} ${stepId}: limited too long, running on fallback model ${describeModel(choice)}`);
+      const previous = round === 0 ? undefined : roundVerdict(priorResults, round - 1, repo.testCommand);
+      const prompt =
+        previous?.kind === "failed" ? repairPrompt(previous.feedback, repo.testCommand) : fixPrompt(issue, repo.testCommand);
+      const promptFile = join(dataDir, "prompts", `${id}-${stepId}.md`);
+      mkdirSync(join(dataDir, "prompts"), { recursive: true });
+      writeFileSync(promptFile, `${prompt}\n`);
+      const sessionId = round === 0 ? undefined : latest(undefined, priorResults, "session_id");
+      let omegaSession: string | undefined;
+      const tirion = tirionStep({
+        stepId,
+        worktree,
+        promptFile,
+        stateDir,
+        providerProfile: choice.profile,
+        baseModel: choice.model,
+        defaultLimitWaitMs: config.limits.defaultWaitMs,
+        onSession: (session) => void (omegaSession = session),
+        log,
+        now,
+        ...(typeof sessionId === "string" ? { resumeSessionId: sessionId } : {}),
+        ...(deps.tirionBin === undefined ? {} : { bin: deps.tirionBin }),
+        ...(deps.tirionRunner === undefined ? {} : { runner: deps.tirionRunner }),
+        ...(deps.sleep === undefined ? {} : { sleep: deps.sleep }),
+      });
+      const result = obj(await tirion.run({ stepId, idempotencyKey, priorResults }));
+      const committed = await commitAll(worktree, `Fix ${issue.rule} at ${issue.path ?? issue.component} (${issue.key})`);
+      const sha = await headSha(worktree);
+      // The base file stays: if this result is lost to a crash, compensation still resets to it. The
+      // budget marker goes: a re-run then runs Tirion again, and that real run is counted.
+      rmSync(budgetFile, { force: true });
+      return {
+        ...result,
+        round,
+        model: describeModel(choice),
+        fallback,
+        changed: committed || sha !== base,
+        sha,
+        ...(omegaSession === undefined ? {} : { omega_session_id: omegaSession }),
+      };
+    },
+    compensate: async ({ idempotencyKey }) => {
+      const killed = killRecordedGroup(pidFilePath(stateDir, idempotencyKey));
+      const baseFile = stateFile(idempotencyKey, "base");
+      if (existsSync(baseFile)) await resetTo(worktree, readFileSync(baseFile, "utf8").trim());
+      log(`job ${job.step_id} fix-${round}: compensated (${killed ? "killed leftover tirion group, " : ""}worktree back to the round's start)`);
+    },
+  });
+
+  const testStep = (round: number): SagaStep => ({
+    stepId: `test-${round}`,
+    run: async ({ priorResults = {} }) => {
+      const fix = priorResults[`fix-${round}`];
+      if (skipped(fix)) return SKIPPED(round);
+      if (obj(fix)["changed"] !== true) return { round, passed: false, no_change: true };
+      const run = await runTests(worktree, repo.testCommand, deps.testTimeoutMs ?? 30 * 60_000);
+      return { round, passed: run.passed, exit_code: run.exitCode, output_tail: run.outputTail, test_ms: run.durationMs };
+    },
+    compensate: () => undefined,
+  });
+
+  const prStep = (round: number): SagaStep => ({
+    stepId: `pr-${round}`,
+    run: async ({ priorResults = {} }) => {
+      if (obj(priorResults[`test-${round}`])["passed"] !== true) return SKIPPED(round);
+      const pushedAt = now();
+      await pushBranch(worktree, branch, gitContext());
+      const sha = await headSha(worktree);
+      const github = deps.github();
+      // Reuse the open PR from this branch: a restart (or a repair round) never opens a second one.
+      const existing = await github.findOpenPullRequest(repo.fork, branch);
+      const pr =
+        existing ??
+        (await github.createPullRequest(repo.fork, {
+          title: `Fix ${issue.rule}: ${issue.message}`.slice(0, 200),
+          head: branch,
+          base: repo.defaultBranch,
+          body: prBody(issue),
+        }));
+      if (existing === undefined) log(`job ${job.step_id}: opened PR #${pr.number} ${pr.url}`);
+      return { round, pr_number: pr.number, pr_url: pr.url, sha, pushed_at: pushedAt, reused: existing !== undefined };
+    },
+    compensate: () => undefined,
+  });
+
+  const gateStep = (round: number): SagaStep => ({
+    stepId: `gate-${round}`,
+    run: async ({ priorResults = {} }) => {
+      const pr = obj(priorResults[`pr-${round}`]);
+      if (skipped(priorResults[`pr-${round}`]) || typeof pr["pr_number"] !== "number") return SKIPPED(round);
+      const pushedAt = typeof pr["pushed_at"] === "number" ? pr["pushed_at"] : now();
+      const gate = await deps.sonar().prGate(repo.sonarProjectKey, pr["pr_number"], {
+        ...deps.gatePoll,
+        ...(typeof pr["sha"] === "string" ? { commitSha: pr["sha"] } : {}),
+        // Sonar dates have whole seconds
+        analyzedAfter: pushedAt - 1000,
+      });
+      log(`job ${job.step_id}: quality gate on PR #${pr["pr_number"]} (round ${round}): ${gate.status}`);
+      return JSON.parse(
+        JSON.stringify({
+          round,
+          gate_status: gate.status,
+          conditions: gate.conditions,
+          new_issues: gate.newIssues.map(issueSummary),
+          polls: gate.polls,
+        }),
+      ) as JsonObject;
+    },
+    compensate: () => undefined,
+  });
+
+  const doneStep: SagaStep = {
+    stepId: "done",
+    run: async ({ priorResults = {} }) => {
+      const last = lastRound(priorResults, rounds);
+      const verdict = roundVerdict(priorResults, last, repo.testCommand);
+      const prNumber = latest(undefined, priorResults, "pr_number");
+      const base = { rounds: last + 1, issue: issue.key, branch, ...(typeof prNumber === "number" ? { pr_number: prNumber } : {}) };
+      if (verdict.kind === "passed") {
+        log(`job ${job.step_id}: quality gate passed; PR #${String(prNumber)} stays open for review`);
+        return { ...base, result: "passed" };
+      }
+      if (verdict.kind === "timeout") {
+        log(`job ${job.step_id}: no quality gate result in time; PR #${String(prNumber)} stays open`);
+        return { ...base, result: "gate timeout" };
+      }
+      if (typeof prNumber !== "number") {
+        log(`job ${job.step_id}: tests still fail after ${last} repair round(s); no PR was opened`);
+        return { ...base, result: "tests failing" };
+      }
+      const github = deps.github();
+      const comments = await github.listComments(repo.fork, prNumber);
+      if (!comments.some((body) => body.includes(REJECTED_MARKER))) await github.addComment(repo.fork, prNumber, closingComment(last, verdict));
+      await github.closePullRequest(repo.fork, prNumber);
+      log(`job ${job.step_id}: rejected by gate after ${last} repair round(s); closed PR #${prNumber} (branch kept)`);
+      return { ...base, result: "rejected by gate" };
+    },
+    compensate: () => undefined,
+  };
+
+  const roundSteps = Array.from({ length: rounds + 1 }, (_, r) => [fixStep(r), testStep(r), prStep(r), gateStep(r)]).flat();
+  return withRunLog([worktreeStep, ...roundSteps, doneStep], { jobId: job.step_id, path: runLogPath(dataDir), now });
+}
+
+/** The saga of a sonar-sweep job: one step that sweeps the repo's project and enqueues its top issues. */
+export function sonarSweepSteps(job: Job, deps: GatekeeperDeps): SagaStep[] {
+  const repo = repoNamed(deps.config, job.repo);
+  const sweep: SagaStep = {
+    stepId: "sweep",
+    run: async () => {
+      const snapshot = await deps.sonar().sweep(repo.sonarProjectKey);
+      const picked = topIssues(snapshot, deps.config.sonarFix.topIssues);
+      let enqueued = 0;
+      for (const issue of picked) if (!deps.enqueue(fixJob(repo.name, issue)).deduped) enqueued++;
+      deps.log?.(
+        `sweep ${repo.name}: ${snapshot.issues.length} open issues, picked ${picked.length}, ` +
+          `enqueued ${enqueued} fix job(s) (${picked.length - enqueued} already queued)`,
+      );
+      return { issues: snapshot.issues.length, picked: picked.map((i) => i.key), enqueued, deduped: picked.length - enqueued };
+    },
+    compensate: () => undefined,
+  };
+  return withRunLog([sweep], { jobId: job.step_id, path: runLogPath(deps.dataDir), ...(deps.now === undefined ? {} : { now: deps.now }) });
+}
+
+/** Holds new fix jobs once tonight's Tirion budget is spent. */
+export function budgetAdmission(budget: TirionBudget) {
+  return (job: Job, now: number) =>
+    job.type !== SONAR_FIX_TYPE || budget.hasRoom()
+      ? undefined
+      : {
+          reason: `spend budget reached: ${budget.used()}/${budget.max} tirion runs tonight (${budget.night}); no new fix jobs`,
+          until: nextNightStart(now),
+        };
+}

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi, afterEach } from "vitest";
 import { fakeFetch, type FakeRoute } from "../../test/fixtures/sonar/fake-fetch.js";
-import { SEARCH_RESULT_CAP, createSonarClient, fetchAllPages, gateOutcome, isPending, nextDelay, sonarClientFromEnv, DEFAULT_POLL } from "./client.js";
+import { SEARCH_RESULT_CAP, createSonarClient, fetchAllPages, gateOutcome, isPending, nextDelay, prAnalysisFresh, sonarClientFromEnv, DEFAULT_POLL } from "./client.js";
 import { SonarApiError, createSonarHttp } from "./http.js";
 import { COMMON_METRICS, LEGACY_METRICS, MQR_METRICS } from "./parse.js";
 import * as barrel from "./index.js";
@@ -199,6 +199,41 @@ describe("prGate", () => {
     await client.prGate("acme_shop", 7);
     expect(messages.length).toBeGreaterThan(0);
     expect(messages.join("\n")).not.toContain(TOKEN);
+  });
+});
+
+describe("prGate after a new push", () => {
+  const prList = (sha: string | undefined, date: string) =>
+    ({ pullRequests: [{ key: "8" }, { key: "7", analysisDate: date, ...(sha === undefined ? {} : { commit: { sha } }) }] });
+
+  it("waits until the PR's latest analysis is of the pushed commit", async () => {
+    const lists = [prList("old", "2026-12-20T03:00:00+0000"), prList("new", "2026-12-20T03:05:00+0000")];
+    const gets: string[] = [];
+    const http = {
+      get: async (path: string) => {
+        gets.push(path);
+        if (path === "api/project_pull_requests/list") return lists.shift() ?? prList("new", "");
+        if (path === "api/qualitygates/project_status") return { projectStatus: { status: "OK", conditions: [] } };
+        return { paging: { total: 0 }, issues: [] };
+      },
+    };
+    const messages: string[] = [];
+    const client = createSonarClient({ http, organization: "acme", sleep: async () => undefined, log: (m) => void messages.push(m) });
+    expect(await client.prGate("acme_shop", 7, { commitSha: "new" })).toMatchObject({ status: "OK", polls: 2 });
+    expect(gets.filter((p) => p === "api/qualitygates/project_status")).toHaveLength(1);
+    expect(messages).toEqual(["sonar acme_shop PR 7: latest push not analysed yet; waiting"]);
+  });
+
+  it("prAnalysisFresh: commit first, then analysis date", () => {
+    const after = Date.parse("2026-12-20T03:01:00Z");
+    expect(prAnalysisFresh(prList("a", ""), "7", { commitSha: "a" })).toBe(true);
+    expect(prAnalysisFresh(prList("a", ""), "7", { commitSha: "b", analyzedAfter: 0 })).toBe(false);
+    expect(prAnalysisFresh(prList(undefined, "2026-12-20T03:02:00+0000"), "7", { commitSha: "b", analyzedAfter: after })).toBe(true);
+    expect(prAnalysisFresh(prList(undefined, "2026-12-20T03:00:00+0000"), "7", { analyzedAfter: after })).toBe(false);
+    expect(prAnalysisFresh(prList(undefined, "garbage"), "7", { analyzedAfter: after })).toBe(false);
+    expect(prAnalysisFresh(prList(undefined, ""), "7", { commitSha: "b" })).toBe(false);
+    expect(prAnalysisFresh(prList(undefined, ""), "7", {})).toBe(true);
+    expect(prAnalysisFresh({}, "7", {})).toBe(false);
   });
 });
 

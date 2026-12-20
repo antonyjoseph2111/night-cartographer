@@ -3,9 +3,40 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { tempDir } from "../test-helpers.js";
-import { DEFAULT_CONFIG, describeModel, loadNightshiftConfig, modelFor, parseNightshiftConfig, parseNightshiftYaml } from "./nightshift.js";
+import { DEFAULT_CONFIG, describeModel, loadNightshiftConfig, modelFor, parseNightshiftConfig, parseNightshiftYaml, repoNamed } from "./nightshift.js";
 
 const REPO_CONFIG = fileURLToPath(new URL("../../nightshift.yaml", import.meta.url));
+
+describe("repos, sonar_fix and budget", () => {
+  const repo = { name: "shop", fork: "acme/shop", sonarProjectKey: "acme_shop", testCommand: "npm test", defaultBranch: "main" };
+
+  it("reads repos with a default clone URL, and the fix and budget settings", () => {
+    const config = parseNightshiftConfig({ repos: [repo, { ...repo, name: "b", cloneUrl: " /tmp/fork.git " }], sonar_fix: { top_issues: 3, max_repair_rounds: 0 }, budget: { max_tirion_runs_per_night: 7 } });
+    expect(config.repos).toEqual([{ ...repo, cloneUrl: "https://github.com/acme/shop.git" }, { ...repo, name: "b", cloneUrl: "/tmp/fork.git" }]);
+    expect(config.sonarFix).toEqual({ topIssues: 3, maxRepairRounds: 0 });
+    expect(config.budget).toEqual({ maxTirionRunsPerNight: 7 });
+    expect(repoNamed(config, "b").name).toBe("b");
+    expect(() => repoNamed(config, "zz")).toThrow('no repo named "zz" in nightshift.yaml repos');
+  });
+
+  it("names the bad repo field", () => {
+    const bad = (repos: unknown) => () => parseNightshiftConfig({ repos });
+    expect(bad({})).toThrow("repos must be a list");
+    expect(bad(["x"])).toThrow("repos[0] must be a mapping");
+    expect(bad([{ ...repo, testCommand: "" }])).toThrow("repos[0].testCommand must be a non-blank string");
+    expect(bad([{ ...repo, fork: "acme" }])).toThrow('repos[0].fork must look like owner/repo, got "acme"');
+    expect(bad([{ ...repo, fork: "a/b/c" }])).toThrow("must look like owner/repo");
+    expect(bad([{ ...repo, cloneUrl: 3 }])).toThrow("repos[0].cloneUrl must be a non-blank string");
+    expect(bad([repo, repo])).toThrow('repos: duplicate name "shop"');
+  });
+
+  it("names a bad count or section", () => {
+    expect(() => parseNightshiftConfig({ sonar_fix: { top_issues: 0 } })).toThrow("sonar_fix.top_issues must be an integer >= 1");
+    expect(() => parseNightshiftConfig({ sonar_fix: { max_repair_rounds: 1.5 } })).toThrow("sonar_fix.max_repair_rounds must be an integer >= 0");
+    expect(() => parseNightshiftConfig({ budget: { max_tirion_runs_per_night: -1 } })).toThrow("budget.max_tirion_runs_per_night must be an integer >= 0");
+    expect(() => parseNightshiftConfig({ budget: [] })).toThrow("budget must be a mapping");
+  });
+});
 
 describe("parseNightshiftYaml", () => {
   it("reads models and limits", () => {
@@ -20,7 +51,7 @@ limits:
 `);
     expect(config.models.agents["fixer"]).toEqual({ profile: "claude-plan", model: "opus" });
     expect(config.models.agents["prover"]).toEqual({ profile: "openai", model: "gpt" });
-    expect(config.models.agents["mapper"]).toEqual({ profile: "claude-plan", model: "haiku" });
+    expect(config.models.agents["mapper"]).toEqual({ profile: "claude-plan", model: "claude-haiku-5-5" });
     expect(config.models.fallback).toEqual({ profile: "ollama", model: "llama" });
     expect(config.limits).toEqual({ maxWaitMs: 30 * 60_000, defaultWaitMs: 5 * 60_000 });
   });
@@ -63,7 +94,7 @@ describe("loadNightshiftConfig", () => {
 
 describe("modelFor", () => {
   it("returns the agent's model and refuses an unknown agent", () => {
-    expect(describeModel(modelFor(DEFAULT_CONFIG, "fixer"))).toBe("claude-plan/sonnet");
+    expect(describeModel(modelFor(DEFAULT_CONFIG, "fixer"))).toBe("claude-plan/claude-sonnet-5-5");
     expect(() => modelFor(DEFAULT_CONFIG, "poet")).toThrow('no model configured for agent "poet" (nightshift.yaml models.poet)');
   });
 });

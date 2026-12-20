@@ -1,0 +1,317 @@
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { FileOmegaDurableTaskJournalStore, type WorkQueue } from "@future-agi/omega-core";
+import { branchSha, fakeGitHub, fakeSonar, makeFork, rawIssue } from "../../test/fixtures/gatekeeper/fakes.js";
+import { parseNightshiftConfig } from "../config/nightshift.js";
+import { createGitHubClient } from "../github/client.js";
+import { openJobQueue, recoverStaleWork, submitJob } from "../jobs/queue.js";
+import { journalPath, queuePath } from "../paths.js";
+import { runSaga, type SagaStep } from "../saga/saga.js";
+import { createSonarClient } from "../sonar/client.js";
+import { createSonarHttp } from "../sonar/http.js";
+import { FAKE_TIRION, noSleep, tempDir, waitFor } from "../test-helpers.js";
+import { drainQueue, processNextJob, type JobHandler, type ProcessDeps, type ProcessOutcome } from "../worker/process.js";
+import { nextNightStart, openTirionBudget } from "./budget.js";
+import type { RunLogEvent } from "./run-log.js";
+import {
+  REJECTED_MARKER,
+  SONAR_FIX_TYPE,
+  SONAR_SWEEP_TYPE,
+  budgetAdmission,
+  fixJob,
+  runLogPath,
+  sonarFixSteps,
+  sonarSweepSteps,
+  sweepJob,
+  type GatekeeperDeps,
+} from "./sonar-fix.js";
+
+afterEach(() => void vi.unstubAllEnvs());
+
+const PROJECT = "acme_shop";
+const ISSUE_KEY = "AY-bug-1";
+const BRANCH = `nightshift/sonar-${ISSUE_KEY}`;
+const FIX_ID = `sonar-fix:shop:${ISSUE_KEY}`;
+const PASSES = 'grep -q "edited by fake tirion" README.md';
+const noTimers = { setInterval: () => 0, clearInterval: () => undefined };
+
+interface Scenario {
+  readonly gates: readonly ("OK" | "ERROR")[];
+  readonly testCommand?: string;
+  readonly maxRepairRounds?: number;
+  readonly maxRuns?: number;
+  readonly issues?: number;
+}
+
+function setup(scenario: Scenario) {
+  const dataDir = tempDir();
+  const argsLog = join(dataDir, "tirion-args.log");
+  vi.stubEnv("FAKE_TIRION_MODE", "success");
+  vi.stubEnv("FAKE_TIRION_ARGS_LOG", argsLog);
+  const fork = makeFork();
+  const config = parseNightshiftConfig({
+    repos: [{ name: "shop", fork: "acme/shop", sonarProjectKey: PROJECT, testCommand: scenario.testCommand ?? PASSES, defaultBranch: "main", cloneUrl: fork }],
+    sonar_fix: { top_issues: 5, max_repair_rounds: scenario.maxRepairRounds ?? 2 },
+    budget: { max_tirion_runs_per_night: scenario.maxRuns ?? 20 },
+  });
+  const github = fakeGitHub("acme/shop");
+  const issues = [rawIssue(ISSUE_KEY, PROJECT, "BUG", "MAJOR", 1), rawIssue("AY-smell-2", PROJECT, "CODE_SMELL", "MINOR", 2)].slice(0, scenario.issues ?? 1);
+  const sonar = fakeSonar({ projectKey: PROJECT, issues, gates: scenario.gates, fork, branchOf: (n) => github.prs.find((p) => p.number === n)?.head });
+  const sonarClient = createSonarClient({
+    http: createSonarHttp({ baseUrl: "https://sonarcloud.io", token: "sq-token", organization: "acme" }, sonar.fetch),
+    organization: "acme",
+    sleep: noSleep,
+    poll: { timeoutMs: 2000, initialDelayMs: 1 },
+  });
+  const budget = openTirionBudget({ maxRuns: scenario.maxRuns ?? 20, dir: join(dataDir, "budget"), now: Date.now() });
+  const messages: string[] = [];
+  const log = (m: string) => void messages.push(m);
+  let queue: WorkQueue = openJobQueue({ filePath: queuePath(dataDir) });
+  const gatekeeper: GatekeeperDeps = {
+    config,
+    dataDir,
+    sonar: () => sonarClient,
+    github: () => createGitHubClient({ token: "gh-token" }, github.fetch),
+    githubToken: () => "gh-token",
+    budget,
+    enqueue: (job) => submitJob(queue, job),
+    tirionBin: FAKE_TIRION,
+    sleep: noSleep,
+    log,
+  };
+  /** Worker deps on the queue and journal files; `crashAt` makes that step hang after its effects, like a killed worker. */
+  const worker = (crashAt?: { step: string; crashed: () => void }): ProcessDeps => {
+    const wrap = (steps: SagaStep[]): SagaStep[] =>
+      crashAt === undefined
+        ? steps
+        : steps.map((s) =>
+            s.stepId !== crashAt.step
+              ? s
+              : {
+                  ...s,
+                  run: async (ctx) => {
+                    await s.run(ctx);
+                    crashAt.crashed();
+                    return new Promise<never>(() => undefined);
+                  },
+                },
+          );
+    const handlers: Record<string, JobHandler> = {
+      [SONAR_SWEEP_TYPE]: (job) => wrap(sonarSweepSteps(job, gatekeeper)),
+      [SONAR_FIX_TYPE]: (job, context) => wrap(sonarFixSteps(job, context, gatekeeper)),
+    };
+    return {
+      queue,
+      journal: new FileOmegaDurableTaskJournalStore(journalPath(dataDir)),
+      handlers,
+      workerId: "w",
+      log,
+      timers: noTimers,
+      admit: budgetAdmission(budget),
+    };
+  };
+  /** A new worker process: fresh queue and journal objects on the same files, stale leases returned. */
+  const restart = (): void => {
+    queue = openJobQueue({ filePath: queuePath(dataDir) });
+    recoverStaleWork(queue, Date.now());
+  };
+  const drain = (deps = worker()): Promise<ProcessOutcome[]> => drainQueue(deps, { exitWhenIdle: true, pollMs: 0, sleep: noSleep });
+  const runLog = (): RunLogEvent[] =>
+    existsSync(runLogPath(dataDir)) ? readFileSync(runLogPath(dataDir), "utf8").trim().split("\n").map((l) => JSON.parse(l) as RunLogEvent) : [];
+  const done = () => runLog().filter((e) => e.jobId === FIX_ID && e.step === "done");
+  const tirionRuns = () => (existsSync(argsLog) ? readFileSync(argsLog, "utf8").trim().split("\n") : []);
+  const fixJobs = () => queue.list().filter((item) => item.kind === SONAR_FIX_TYPE);
+  submitJob(queue, sweepJob("shop", "2026-12-19"));
+  return { dataDir, fork, github, sonar, budget, messages, worker, restart, drain, runLog, done, tirionRuns, fixJobs, queue: () => queue };
+}
+
+describe("sonar-fix job", () => {
+  it("a fix that passes the gate the first time leaves its PR open", async () => {
+    const s = setup({ gates: ["OK"] });
+    const outcomes = await s.drain();
+    expect(outcomes.map((o) => o.kind)).toEqual(["done", "done"]);
+    expect(s.done()).toEqual([expect.objectContaining({ outcome: "passed", prNumber: 1, sessionId: "sess_fake1234" })]);
+    expect(s.github.prs).toEqual([expect.objectContaining({ number: 1, head: BRANCH, base: "main", state: "open", comments: [] })]);
+    expect(s.github.prs[0]?.title).toBe("Fix typescript:S2259: BUG AY-bug-1 needs a fix");
+    expect(branchSha(s.fork, BRANCH)).toBeDefined();
+    expect(s.tirionRuns()).toHaveLength(1);
+    expect(s.tirionRuns()[0]).toContain("--build-provider-profile claude-plan --build-base-model claude-sonnet-5-5");
+    expect(s.budget.used()).toBe(1);
+
+    const steps = s.runLog().filter((e) => e.jobId === FIX_ID);
+    expect(steps.map((e) => [e.step, e.outcome])).toEqual([
+      ["worktree", "ok"], ["fix-0", "ok"], ["test-0", "ok"], ["pr-0", "ok"], ["gate-0", "ok"],
+      ["fix-1", "skipped"], ["test-1", "skipped"], ["pr-1", "skipped"], ["gate-1", "skipped"],
+      ["fix-2", "skipped"], ["test-2", "skipped"], ["pr-2", "skipped"], ["gate-2", "skipped"],
+      ["done", "passed"],
+    ]);
+    expect(steps.find((e) => e.step === "fix-0")).toMatchObject({ model: "claude-plan/claude-sonnet-5-5", sessionId: "sess_fake1234", prNumber: null });
+    expect(steps.find((e) => e.step === "gate-0")).toMatchObject({ gateStatus: "OK", prNumber: 1 });
+    expect(steps.every((e) => typeof e.durationMs === "number" && e.at !== "")).toBe(true);
+    const prompt = readFileSync(join(s.dataDir, "prompts", "sonar-fix_shop_AY-bug-1-fix-0.md"), "utf8");
+    expect(prompt).toContain("- Rule: typescript:S2259");
+    expect(prompt).toContain("- File: README.md:1");
+    expect(prompt).toContain("never\nmark the issue as false positive");
+    expect(s.messages).toContain("sweep shop: 1 open issues, picked 1, enqueued 1 fix job(s) (0 already queued)");
+  }, 30_000);
+
+  it("a fix that fails the gate is repaired in the same Tirion session and passes", async () => {
+    const s = setup({ gates: ["ERROR", "OK"] });
+    await s.drain();
+    expect(s.done()).toEqual([expect.objectContaining({ outcome: "passed", prNumber: 1 })]);
+    expect(s.github.created()).toBe(1);
+    expect(s.github.prs[0]?.state).toBe("open");
+    expect(s.tirionRuns()).toHaveLength(2);
+    expect(s.tirionRuns()[1]).toMatch(/^--resume sess_fake1234 --prompt @/);
+    const repair = readFileSync(join(s.dataDir, "prompts", "sonar-fix_shop_AY-bug-1-fix-1.md"), "utf8");
+    expect(repair).toContain("The SonarQube quality gate failed");
+    expect(repair).toContain("- new_coverage: 41.0 (LT 80)");
+    expect(repair).toContain("- typescript:S1854 at README.md:3: Remove this useless assignment.");
+    expect(s.runLog().filter((e) => e.step.startsWith("gate-")).map((e) => e.gateStatus)).toEqual(["ERROR", "OK", null]);
+    expect(s.sonar.analysedCommits()).toBe(2);
+    expect(s.budget.used()).toBe(2);
+  }, 30_000);
+
+  it("a fix still failing after the last repair round is closed with a comment, branch kept", async () => {
+    const s = setup({ gates: ["ERROR"] });
+    await s.drain();
+    expect(s.done()).toEqual([expect.objectContaining({ outcome: "rejected by gate", prNumber: 1 })]);
+    expect(s.tirionRuns()).toHaveLength(3);
+    const pr = s.github.prs[0];
+    expect(pr?.state).toBe("closed");
+    expect(pr?.comments).toHaveLength(1);
+    expect(pr?.comments[0]).toContain(REJECTED_MARKER);
+    expect(pr?.comments[0]).toContain("After 2 repair rounds, the SonarQube quality gate still fails.");
+    expect(pr?.comments[0]).toContain("- `new_coverage`: 41.0 (LT 80)");
+    expect(branchSha(s.fork, BRANCH)).toBeDefined();
+    expect(s.messages).toContain(`job ${FIX_ID}: rejected by gate after 2 repair round(s); closed PR #1 (branch kept)`);
+  }, 30_000);
+
+  it("failing tests count as a failed round; the repair round fixes them", async () => {
+    const s = setup({ gates: ["OK"], testCommand: 'test "$(grep -c "edited by fake tirion" README.md)" -ge 2' });
+    await s.drain();
+    expect(s.done()).toEqual([expect.objectContaining({ outcome: "passed", prNumber: 1 })]);
+    expect(s.runLog().filter((e) => e.jobId === FIX_ID).map((e) => [e.step, e.outcome]).slice(0, 7)).toEqual([
+      ["worktree", "ok"], ["fix-0", "ok"], ["test-0", "ok"], ["pr-0", "skipped"], ["gate-0", "skipped"], ["fix-1", "ok"], ["test-1", "ok"],
+    ]);
+    const repair = readFileSync(join(s.dataDir, "prompts", "sonar-fix_shop_AY-bug-1-fix-1.md"), "utf8");
+    expect(repair).toContain("The tests failed:");
+  }, 30_000);
+
+  it("tests that never pass open no PR", async () => {
+    const s = setup({ gates: ["OK"], testCommand: "echo broken; exit 3", maxRepairRounds: 1 });
+    await s.drain();
+    expect(s.done()).toEqual([expect.objectContaining({ outcome: "tests failing", prNumber: null })]);
+    expect(s.github.prs).toEqual([]);
+    expect(readFileSync(join(s.dataDir, "prompts", "sonar-fix_shop_AY-bug-1-fix-1.md"), "utf8")).toContain("exited 3");
+  }, 30_000);
+
+  it("a round in which Tirion changed nothing is a failed round", async () => {
+    const s = setup({ gates: ["OK"], maxRepairRounds: 1 });
+    vi.stubEnv("FAKE_TIRION_MODE", "nochange");
+    await s.drain();
+    expect(s.done()).toEqual([expect.objectContaining({ outcome: "tests failing" })]);
+    expect(readFileSync(join(s.dataDir, "prompts", "sonar-fix_shop_AY-bug-1-fix-1.md"), "utf8")).toContain("changed no files");
+  }, 30_000);
+});
+
+describe("a restart in the middle of a step", () => {
+  const cases: [string, readonly ("OK" | "ERROR")[], number, string][] = [
+    ["sweep", ["OK"], 2, "passed"],
+    ["worktree", ["OK"], 2, "passed"],
+    ["fix-0", ["OK"], 2, "passed"],
+    ["test-0", ["OK"], 2, "passed"],
+    ["pr-0", ["OK"], 2, "passed"],
+    ["gate-0", ["ERROR", "OK"], 2, "passed"],
+    ["fix-1", ["ERROR", "OK"], 2, "passed"],
+    ["pr-1", ["ERROR", "OK"], 2, "passed"],
+    ["done", ["ERROR"], 1, "rejected by gate"],
+  ];
+
+  it.each(cases)("after %s duplicates no PR, job, comment or budget", async (step, gates, maxRepairRounds, result) => {
+    const s = setup({ gates, maxRepairRounds });
+    let crashed = false;
+    if (step !== "sweep") expect((await processNextJob(s.worker())).kind).toBe("done");
+    void processNextJob(s.worker({ step, crashed: () => void (crashed = true) }));
+    await waitFor(() => crashed, 20_000);
+
+    s.restart();
+    await s.drain();
+
+    // the run log has one event per attempt of a step, so a crashed `done` shows up twice
+    expect(s.done().at(-1)).toMatchObject({ outcome: result });
+    expect(s.fixJobs()).toHaveLength(1);
+    expect(s.fixJobs()[0]?.state).toBe("done");
+    expect(s.github.created()).toBe(1);
+    expect(s.github.prs[0]?.comments.length ?? 0).toBeLessThanOrEqual(1);
+    const rounds = gates.length === 1 && gates[0] === "ERROR" ? maxRepairRounds + 1 : gates.length;
+    // a fix round that finished but was not journaled runs Tirion again, and the budget counts that real run
+    expect(s.budget.used()).toBe(step.startsWith("fix-") ? rounds + 1 : rounds);
+    expect(s.tirionRuns()).toHaveLength(s.budget.used());
+    if (step === "fix-0") {
+      // the re-run started from the round's base commit: one fix commit on the branch, not two
+      expect(s.messages.some((m) => m.includes("fix-0: compensated"))).toBe(true);
+      expect(readFileSync(join(s.dataDir, "worktrees", "sonar-fix_shop_AY-bug-1", "README.md"), "utf8").match(/edited by fake tirion/g)).toHaveLength(1);
+    }
+  }, 40_000);
+});
+
+describe("the spend budget", () => {
+  it("stops new fix jobs once tonight's Tirion runs are spent", async () => {
+    const s = setup({ gates: ["OK"], maxRuns: 1, issues: 2 });
+    const outcomes = await s.drain();
+    expect(outcomes.map((o) => o.kind)).toEqual(["done", "done", "held"]);
+    const held = outcomes[2];
+    expect(held).toMatchObject({ kind: "held", jobId: "sonar-fix:shop:AY-smell-2", reason: expect.stringContaining("spend budget reached: 1/1 tirion runs tonight") });
+    expect(s.fixJobs().find((j) => j.idempotencyKey === "sonar-fix:shop:AY-smell-2")).toMatchObject({ state: "queued", attempts: 0 });
+    expect(s.messages.some((m) => m.startsWith("job sonar-fix:shop:AY-smell-2 held (spend budget reached"))).toBe(true);
+    expect(s.tirionRuns()).toHaveLength(1);
+  }, 30_000);
+
+  it("parks a job whose repair round finds the budget spent, without failing it", async () => {
+    const s = setup({ gates: ["ERROR", "OK"], maxRuns: 1 });
+    const outcomes = await s.drain();
+    expect(outcomes.map((o) => o.kind)).toEqual(["done", "held"]);
+    expect(outcomes[1]).toMatchObject({ reason: "fix-1: spend budget reached (1/1 tirion runs tonight, " + s.budget.night + ")" });
+    expect(s.fixJobs()[0]).toMatchObject({ state: "queued", attempts: 0, notBefore: nextNightStart(Date.now()) });
+    expect(s.runLog().at(-1)).toMatchObject({ step: "fix-1", outcome: "parked" });
+  }, 30_000);
+});
+
+describe("fixer model", () => {
+  it("runs on the fallback model once the job has been limited past the max wait", async () => {
+    const s = setup({ gates: ["OK"], maxRepairRounds: 0 });
+    await processNextJob(s.worker());
+    const fix = s.fixJobs()[0];
+    const job = { type: SONAR_FIX_TYPE, repo: "shop", step_id: FIX_ID, payload: fix?.payload["payload"] as never };
+    const deps = s.worker();
+    const steps = (deps.handlers[SONAR_FIX_TYPE] as JobHandler)(job, { now: Date.now(), limitedSince: Date.now() - 3 * 3_600_000 });
+    const { receipt } = await runSaga({ taskId: "t", epochId: "e", steps, journal: deps.journal });
+    expect(receipt.status).toBe("succeeded");
+    expect(s.tirionRuns()[0]).toContain("--build-provider-profile google --build-base-model gemini-flash-latest");
+    expect(s.messages).toContain(`job ${FIX_ID} fix-0: limited too long, running on fallback model google/gemini-flash-latest`);
+  }, 30_000);
+
+  it("refuses a job whose payload holds no issue", () => {
+    const s = setup({ gates: ["OK"] });
+    const deps = s.worker();
+    expect(() => (deps.handlers[SONAR_FIX_TYPE] as JobHandler)({ type: SONAR_FIX_TYPE, repo: "shop", step_id: "x", payload: {} }, { now: 0, limitedSince: undefined })).toThrow(
+      "payload.issue is not a Sonar issue",
+    );
+  });
+});
+
+describe("fixJob and sweepJob", () => {
+  it("keys fix jobs by repo and issue, sweeps by repo and night", () => {
+    expect(sweepJob("shop", "2026-12-19").step_id).toBe("sonar-sweep:shop:2026-12-19");
+    const issue = { key: "K/1", rule: "r", message: "m", component: "p:a.ts", path: "a.ts", line: undefined, type: undefined, severity: undefined, impacts: [] };
+    expect(fixJob("shop", issue)).toEqual({ type: SONAR_FIX_TYPE, repo: "shop", step_id: "sonar-fix:shop:K/1", payload: { issue: { key: "K/1", rule: "r", message: "m", component: "p:a.ts", path: "a.ts", impacts: [] } } });
+  });
+
+  it("the data dir keeps one worktree per job", async () => {
+    const s = setup({ gates: ["OK"] });
+    await s.drain();
+    expect(readdirSync(join(s.dataDir, "worktrees"))).toEqual(["sonar-fix_shop_AY-bug-1"]);
+  }, 30_000);
+});

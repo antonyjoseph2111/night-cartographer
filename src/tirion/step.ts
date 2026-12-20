@@ -1,6 +1,6 @@
 import { sleep as realSleep } from "../jobs/echo-steps.js";
 import { StepParked, type SagaStep } from "../saga/saga.js";
-import { killRecordedGroup, pidFilePath, runInGroup } from "./process-group.js";
+import { killRecordedGroup, pidFilePath } from "./process-group.js";
 import {
   TIRION_DEFAULTS,
   buildTirionArgs,
@@ -9,6 +9,7 @@ import {
   sessionIdFrom,
   toStepResult,
 } from "./result.js";
+import { defaultTirionRunner, type TirionRunner } from "./runner.js";
 import { resetWorktree } from "./worktree.js";
 
 export interface TirionStepOptions {
@@ -36,6 +37,12 @@ export interface TirionStepOptions {
   /** How long to wait on a usage limit when Tirion reports no reset time. Default 15 minutes. */
   readonly defaultLimitWaitMs?: number;
   readonly now?: () => number;
+  /** How the Tirion process is run. Default: an Omega subagent session in its own process group. */
+  readonly runner?: TirionRunner;
+  /** Extra environment for the Tirion process. */
+  readonly env?: Readonly<Record<string, string>>;
+  /** Called with each run's Omega session id, when it has one. */
+  readonly onSession?: (omegaSessionId: string) => void;
 }
 
 export const DEFAULT_LIMIT_WAIT_MS = 15 * 60_000;
@@ -77,17 +84,25 @@ export function tirionStep(options: TirionStepOptions): SagaStep {
         promptFile: options.promptFile,
         worktree: options.worktree,
         timeoutSec: options.timeoutSec ?? TIRION_DEFAULTS.timeoutSec,
+
         providerProfile: options.providerProfile ?? TIRION_DEFAULTS.providerProfile,
         baseModel: options.baseModel ?? TIRION_DEFAULTS.baseModel,
         ...(resumeSessionId === undefined ? {} : { resumeSessionId }),
       });
+      const runner = options.runner ?? defaultTirionRunner();
+      const timeoutSec = options.timeoutSec ?? TIRION_DEFAULTS.timeoutSec;
       for (let attempt = 1; ; attempt++) {
-        const run = await runInGroup({
+        const run = await runner({
           bin: options.bin ?? TIRION_DEFAULTS.bin,
           args,
           pidFile: pidFilePath(options.stateDir, idempotencyKey),
+          task: `${options.stepId} (${idempotencyKey}) in ${options.worktree}`,
+          // Tirion stops itself at --timeout; this is the backstop past it
+          timeoutMs: (timeoutSec + 60) * 1000,
+          ...(options.env === undefined ? {} : { env: options.env }),
           ...(options.signal === undefined ? {} : { signal: options.signal }),
         });
+        if (run.omegaSessionId !== undefined) options.onSession?.(run.omegaSessionId);
         const at = now();
         const decision = decideTirionOutcome(run, at);
         if (decision.kind === "succeeded") return toStepResult(decision.result, attempt);

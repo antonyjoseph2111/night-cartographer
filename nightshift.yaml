@@ -3,10 +3,10 @@
 # The Tirion provider profile and model each agent runs on
 # (passed as --build-provider-profile and --build-base-model).
 models:
-  fixer: { profile: claude-plan, model: sonnet }
-  mapper: { profile: claude-plan, model: haiku }
-  verifier: { profile: claude-plan, model: haiku }
-  reporter: { profile: claude-plan, model: haiku }
+  fixer: { profile: claude-plan, model: claude-sonnet-5-5 }
+  mapper: { profile: claude-plan, model: claude-haiku-5-5 }
+  verifier: { profile: claude-plan, model: claude-haiku-5-5 }
+  reporter: { profile: claude-plan, model: claude-haiku-5-5 }
   # Used for a job that has waited on a usage limit longer than limits.max_wait_minutes.
   fallback: { profile: google, model: gemini-flash-latest }
 
@@ -16,3 +16,22 @@ limits:
   max_wait_minutes: 120
   # How long to wait when Tirion does not say when the limit resets.
   default_wait_minutes: 15
+
+# Target repositories. Branches are pushed to `fork` and PRs opened there (never merged).
+#   - name: shop
+#     fork: acme/shop                  # owner/repo on GitHub
+#     sonarProjectKey: acme_shop
+#     testCommand: npm ci && npm test  # run with /bin/sh -c in the worktree
+#     defaultBranch: main
+#     cloneUrl: https://github.com/acme/shop.git   # optional; this is the default
+repos: []
+
+# Sonar-fix jobs: how many of a sweep's top issues get a job, and how many repair rounds a job may
+# take after its first fix when tests or the quality gate fail.
+sonar_fix:
+  top_issues: 5
+  max_repair_rounds: 2
+
+# Spend budget: Tirion runs (fixes and repairs) allowed per night. Once reached, no new fix job starts.
+budget:
+  max_tirion_runs_per_night: 20
