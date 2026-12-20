@@ -3,11 +3,12 @@ import { join } from "node:path";
 import { FileOmegaDurableTaskJournalStore } from "@future-agi/omega-core";
 import { loadNightshiftConfig, repoNamed, type NightshiftConfig } from "../config/nightshift.js";
 import { openTirionBudget } from "../gatekeeper/budget.js";
+import { openInFlightTracker } from "../gatekeeper/in-flight.js";
 import { appendRunLog, type RunLogLine } from "../gatekeeper/run-log.js";
 import {
   SONAR_FIX_TYPE,
   SONAR_SWEEP_TYPE,
-  budgetAdmission,
+  gatekeeperAdmission,
   runLogPath,
   sonarFixSteps,
   sonarSweepSteps,
@@ -20,6 +21,7 @@ import type { Job } from "../jobs/job.js";
 import { openJobQueue, recoverStaleWork, submitJob } from "../jobs/queue.js";
 import { TIRION_JOB_TYPE, tirionJob } from "../jobs/tirion-job.js";
 import { journalPath, queuePath } from "../paths.js";
+import { parseFixJobId } from "../report/facts.js";
 import { sonarClientFromEnv, type SonarClient } from "../sonar/client.js";
 import type { SonarFetch } from "../sonar/http.js";
 import type { TirionRunner } from "../tirion/runner.js";
@@ -51,7 +53,11 @@ export function outcomeEvent(outcome: ProcessOutcome, at: string): RunLogLine | 
     case "limited":
       return { kind: "job-outcome", at, jobId: outcome.jobId, outcome: "limited", reason: outcome.reason, until: new Date(outcome.until).toISOString(), why: outcome.why };
     case "held":
-      return { kind: "job-outcome", at, jobId: outcome.jobId, outcome: "held", reason: outcome.reason, until: new Date(outcome.until).toISOString() };
+      return outcome.reason.startsWith("in-flight PR cap")
+        ? undefined
+        : { kind: "job-outcome", at, jobId: outcome.jobId, outcome: "held", reason: outcome.reason, until: new Date(outcome.until).toISOString() };
+    case "waiting":
+      return undefined;
     case "failed":
       return { kind: "job-outcome", at, jobId: outcome.jobId, outcome: "failed", reason: outcome.error };
   }
@@ -129,13 +135,23 @@ export async function runWorker(
     }
     const queuedAtStart = queue.list().filter((item) => item.state === "queued").length;
     log(`queued at start: ${queuedAtStart} job(s) queued (${queue.list().length} total in queue)`);
+    const inFlight = openInFlightTracker(join(args.dataDir, "gate", "in-flight.json"));
     const gatekeeper: GatekeeperDeps = {
       config,
       dataDir: args.dataDir,
       sonar: lazy<SonarClient>(() => sonarClientFromEnv(env, { log, ...(boundaries.sonarFetch === undefined ? {} : { fetch: boundaries.sonarFetch }) })),
-      github: lazy<GitHubClient>(() => createGitHubClient(loadGitHubConfig(env), boundaries.githubFetch)),
+      github: lazy<GitHubClient>(() =>
+        createGitHubClient(
+          {
+            ...loadGitHubConfig(env),
+            allowedTargets: config.repos.map((r) => ({ repo: r.fork, base: r.base })),
+          },
+          boundaries.githubFetch,
+        ),
+      ),
       githubToken: () => env["GITHUB_TOKEN"]?.trim() || undefined,
       budget,
+      inFlight,
       enqueue: (job) => submitJob(queue, job),
       log,
       now,
@@ -171,8 +187,11 @@ export async function runWorker(
             log,
             now,
             maxLimitWaitMs: config.limits.maxWaitMs,
-            admit: budgetAdmission(budget),
+            admit: gatekeeperAdmission(budget, inFlight, config, queue),
             onOutcome: (outcome) => {
+              if (outcome.kind === "failed" && outcome.jobId.startsWith("sonar-fix:")) {
+                inFlight.clear(parseFixJobId(outcome.jobId).repo, outcome.jobId);
+              }
               const event = outcomeEvent(outcome, at());
               if (event !== undefined) appendRunLog(runLog, event);
             },

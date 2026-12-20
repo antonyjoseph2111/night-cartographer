@@ -1,7 +1,13 @@
 import { chmodSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import type { NightshiftConfig } from "../config/nightshift.js";
+import {
+  DEFAULT_GATE_TIMEOUT_MS,
+  DEFAULT_INSTALL_TIMEOUT_MS,
+  DEFAULT_MAX_IN_FLIGHT_PRS,
+  DEFAULT_TEST_TIMEOUT_MS,
+  type NightshiftConfig,
+} from "../config/nightshift.js";
 import { tempDir } from "../test-helpers.js";
 import {
   DEFAULT_MIN_FREE_BYTES,
@@ -27,11 +33,19 @@ const SAMPLE_CONFIG: NightshiftConfig = {
   repos: [
     {
       name: "shop",
+      owner: "acme",
+      repo: "shop",
       fork: "acme/shop",
+      base: "main",
       sonarProjectKey: "acme_shop",
       testCommand: "npm test",
       defaultBranch: "main",
       cloneUrl: "https://github.com/acme/shop.git",
+      packages: [],
+      installTimeoutMs: DEFAULT_INSTALL_TIMEOUT_MS,
+      testTimeoutMs: DEFAULT_TEST_TIMEOUT_MS,
+      gateTimeoutMs: DEFAULT_GATE_TIMEOUT_MS,
+      maxInFlightPrs: DEFAULT_MAX_IN_FLIGHT_PRS,
     },
   ],
   sonarFix: { topIssues: 25, maxRepairRounds: 2 },
@@ -344,5 +358,116 @@ describe("runPreflight", () => {
     expect(ghNetworkErr.checks.find((c) => c.name === "github")?.detail).not.toContain("secret-gh-token");
     expect(ghNetworkErr.checks.find((c) => c.name === "repo-tests")?.detail).toContain("test runner crashed ***");
     expect(ghNetworkErr.checks.find((c) => c.name === "repo-tests")?.detail).not.toContain("secret-gh-token");
+  });
+
+  it("verifies monorepo base checkout on master, install command, and one package's tests", async () => {
+    const omegaHome = tempDir();
+    const dataDir = tempDir();
+    const baseCheckout = join(dataDir, "repos", "actual");
+    const actualConfig: NightshiftConfig = {
+      ...SAMPLE_CONFIG,
+      repos: [
+        {
+          name: "actual",
+          owner: "antonyjoseph2111",
+          repo: "actual",
+          fork: "antonyjoseph2111/actual",
+          base: "master",
+          sonarProjectKey: "antonyjoseph2111_actual",
+          testCommand: "corepack yarn test",
+          defaultBranch: "master",
+          cloneUrl: "https://github.com/antonyjoseph2111/actual.git",
+          installCommand: "corepack yarn install --immutable",
+          preflightTestCommand: "corepack yarn workspace @actual-app/sync-server test",
+          packages: [
+            {
+              prefix: "packages/sync-server",
+              commands: ["corepack yarn workspace @actual-app/sync-server test"],
+            },
+          ],
+          installTimeoutMs: DEFAULT_INSTALL_TIMEOUT_MS,
+          testTimeoutMs: DEFAULT_TEST_TIMEOUT_MS,
+          gateTimeoutMs: DEFAULT_GATE_TIMEOUT_MS,
+          maxInFlightPrs: DEFAULT_MAX_IN_FLIGHT_PRS,
+        },
+      ],
+    };
+    const cmds: string[] = [];
+    const tested: { dir: string; cmd: string }[] = [];
+    const base = passingDeps(omegaHome);
+    const deps: PreflightDeps = {
+      ...base,
+      loadConfig: () => actualConfig,
+      pathExists: (p) => p === join(baseCheckout, ".git"),
+      githubFetch: async (url) => {
+        const path = new URL(url).pathname;
+        if (path === "/repos/antonyjoseph2111/actual") {
+          return {
+            status: 200,
+            ok: true,
+            headers: { get: () => "repo" },
+            text: async () => JSON.stringify({ archived: false, private: false, default_branch: "master", permissions: { push: true } }),
+          };
+        }
+        return { status: 200, ok: true, text: async () => "[]" };
+      },
+      runCmd: async (bin, args, opts) => {
+        cmds.push(`${bin} ${args.join(" ")}`);
+        if (args[0] === "providers") return { code: 0, stdout: PROVIDERS_JSON, stderr: "" };
+        if (args[0] === "ls-remote") return { code: 0, stdout: "abc refs/heads/master\n", stderr: "" };
+        if (args.includes("rev-parse")) return { code: 0, stdout: "master\n", stderr: "" };
+        if (bin === "/bin/sh" && args[1] === "corepack yarn install --immutable") {
+          expect(opts?.cwd).toBe(baseCheckout);
+          return { code: 0, stdout: "Done", stderr: "" };
+        }
+        throw new Error(`unexpected cmd: ${bin} ${args.join(" ")}`);
+      },
+      runRepoTests: async (dir, cmd) => {
+        tested.push({ dir, cmd });
+        return { passed: true, exitCode: 0, outputTail: "ok", durationMs: 10 };
+      },
+    };
+
+    const ok = await runPreflight(parsePreflightArgs(["--data", dataDir]), deps);
+    expect(ok.ok).toBe(true);
+    expect(tested).toEqual([{ dir: baseCheckout, cmd: "corepack yarn workspace @actual-app/sync-server test" }]);
+
+    // Missing base checkout fails
+    const missingBase = await runPreflight(parsePreflightArgs(["--data", dataDir]), {
+      ...deps,
+      pathExists: () => false,
+    });
+    expect(missingBase.ok).toBe(false);
+    expect(missingBase.checks.find((c) => c.name === "repo-tests")?.detail).toContain("base checkout missing");
+
+    // Wrong branch (e.g. main instead of master) fails
+    const wrongBranch = await runPreflight(parsePreflightArgs(["--data", dataDir]), {
+      ...deps,
+      runCmd: async (bin, args, opts) => {
+        if (args.includes("rev-parse")) return { code: 0, stdout: "main\n", stderr: "" };
+        return deps.runCmd!(bin, args, opts);
+      },
+    });
+    expect(wrongBranch.ok).toBe(false);
+    expect(wrongBranch.checks.find((c) => c.name === "repo-tests")?.detail).toContain('is on "main", expected master');
+
+    // Failing install fails
+    const badInstall = await runPreflight(parsePreflightArgs(["--data", dataDir]), {
+      ...deps,
+      runCmd: async (bin, args, opts) => {
+        if (bin === "/bin/sh") return { code: 1, stdout: "", stderr: "yarn immutable error" };
+        return deps.runCmd!(bin, args, opts);
+      },
+    });
+    expect(badInstall.ok).toBe(false);
+    expect(badInstall.checks.find((c) => c.name === "repo-tests")?.detail).toContain("install failed (exit 1)");
+
+    // Failing package tests fail
+    const badPkgTests = await runPreflight(parsePreflightArgs(["--data", dataDir]), {
+      ...deps,
+      runRepoTests: async () => ({ passed: false, exitCode: 1, outputTail: "FAIL", durationMs: 5 }),
+    });
+    expect(badPkgTests.ok).toBe(false);
+    expect(badPkgTests.checks.find((c) => c.name === "repo-tests")?.detail).toContain("exited 1");
   });
 });

@@ -168,7 +168,9 @@ describe("a night where everything failed", () => {
     ]);
     expect(r.main).not.toContain("Review");
     expect(r.details).toContain("| shop | AY-4 | — | — | failed | — |");
+    expect(r.details).toContain("| shop | typescript:S1854: Remove this useless assignment to variable \"total\". | 1 | TIMEOUT | gate never answered | [PR #5](https://github.com/acme/shop/pull/5) |");
     expect(r.details).toMatch(/\| typescript:S3776: Refactor this function to reduce its Cognitive [^|]{5,}… \| 3 \|/);
+    expect(openerFacts(r.facts)).toMatchObject({ failed: 2, gate_never_answered: 1 });
   });
 
   it("moves a long list of failures below the divider instead of growing the main report", () => {

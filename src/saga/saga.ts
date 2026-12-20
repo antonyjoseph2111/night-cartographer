@@ -37,7 +37,11 @@ export interface SagaInput {
  * had died, so the next run of the saga compensates it and runs it again under the same idempotency
  * key, while earlier steps replay from the journal. `runSaga` rethrows it once the step is parked.
  */
+export type ParkWaitKind = "limit" | "hold" | "gate";
+
 export class StepParked extends Error {
+  readonly waitKind: ParkWaitKind;
+
   constructor(
     message: string,
     /** Epoch ms before which running the step again is pointless. */
@@ -49,9 +53,11 @@ export class StepParked extends Error {
      * false for any other wait, such as a spent budget, which simply waits until `resumeAt`.
      */
     readonly countsAsLimit = true,
+    waitKind?: ParkWaitKind,
   ) {
     super(message);
     this.name = "StepParked";
+    this.waitKind = waitKind ?? (countsAsLimit ? "limit" : "hold");
   }
 }
 

@@ -3,16 +3,43 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { tempDir } from "../test-helpers.js";
-import { DEFAULT_CONFIG, describeModel, loadNightshiftConfig, modelFor, parseNightshiftConfig, parseNightshiftYaml, repoNamed } from "./nightshift.js";
+import {
+  DEFAULT_CONFIG,
+  DEFAULT_GATE_TIMEOUT_MS,
+  DEFAULT_INSTALL_TIMEOUT_MS,
+  DEFAULT_MAX_IN_FLIGHT_PRS,
+  DEFAULT_TEST_TIMEOUT_MS,
+  describeModel,
+  loadNightshiftConfig,
+  modelFor,
+  parseNightshiftConfig,
+  parseNightshiftYaml,
+  repoNamed,
+  selectPackageTests,
+  testPromptCommandForIssue,
+} from "./nightshift.js";
 
 const REPO_CONFIG = fileURLToPath(new URL("../../nightshift.yaml", import.meta.url));
 
 describe("repos, sonar_fix and budget", () => {
   const repo = { name: "shop", fork: "acme/shop", sonarProjectKey: "acme_shop", testCommand: "npm test", defaultBranch: "main" };
+  const defaults = {
+    owner: "acme",
+    repo: "shop",
+    base: "main",
+    packages: [],
+    installTimeoutMs: DEFAULT_INSTALL_TIMEOUT_MS,
+    testTimeoutMs: DEFAULT_TEST_TIMEOUT_MS,
+    gateTimeoutMs: DEFAULT_GATE_TIMEOUT_MS,
+    maxInFlightPrs: DEFAULT_MAX_IN_FLIGHT_PRS,
+  };
 
   it("reads repos with a default clone URL, and the fix and budget settings", () => {
     const config = parseNightshiftConfig({ repos: [repo, { ...repo, name: "b", cloneUrl: " /tmp/fork.git " }], sonar_fix: { top_issues: 3, max_repair_rounds: 0 }, budget: { max_tirion_runs_per_night: 7 } });
-    expect(config.repos).toEqual([{ ...repo, cloneUrl: "https://github.com/acme/shop.git" }, { ...repo, name: "b", cloneUrl: "/tmp/fork.git" }]);
+    expect(config.repos).toEqual([
+      { ...repo, ...defaults, cloneUrl: "https://github.com/acme/shop.git" },
+      { ...repo, ...defaults, name: "b", cloneUrl: "/tmp/fork.git" },
+    ]);
     expect(config.sonarFix).toEqual({ topIssues: 3, maxRepairRounds: 0 });
     expect(config.budget).toEqual({ maxTirionRunsPerNight: 7 });
     expect(repoNamed(config, "b").name).toBe("b");
@@ -27,7 +54,120 @@ describe("repos, sonar_fix and budget", () => {
     expect(bad([{ ...repo, fork: "acme" }])).toThrow('repos[0].fork must look like owner/repo, got "acme"');
     expect(bad([{ ...repo, fork: "a/b/c" }])).toThrow("must look like owner/repo");
     expect(bad([{ ...repo, cloneUrl: 3 }])).toThrow("repos[0].cloneUrl must be a non-blank string");
+    expect(bad([{ ...repo, owner: "other" }])).toThrow('repos[0].owner "other" does not match fork "acme/shop"');
+    expect(bad([{ ...repo, repo: "other" }])).toThrow('repos[0].repo "other" does not match fork "acme/shop"');
+    expect(bad([{ ...repo, base: "master" }])).toThrow('repos[0].base "master" does not match defaultBranch "main"');
+    expect(bad([{ ...repo, cloneUrl: "https://github.com/upstream/shop.git" }])).toThrow('targets "upstream/shop", expected fork "acme/shop"');
+    expect(bad([{ ...repo, maxInFlightPrs: 0 }])).toThrow("repos[0].maxInFlightPrs must be an integer >= 1");
+    expect(bad([{ ...repo, gateTimeoutMinutes: -1 }])).toThrow("repos[0].gateTimeoutMinutes must be a positive number of minutes");
+    expect(bad([{ ...repo, packages: { "": { commands: ["x"] } } }])).toThrow("package prefix must be non-blank");
+    expect(bad([{ ...repo, packages: { "packages/a": { commands: [] } } }])).toThrow("commands must not be empty");
     expect(bad([repo, repo])).toThrow('repos: duplicate name "shop"');
+  });
+
+  it("parses explicit owner/repo/base, per-package commands, typechecks, and timeouts", () => {
+    const config = parseNightshiftConfig({
+      repos: [
+        {
+          name: "actual",
+          owner: "antonyjoseph2111",
+          repo: "actual",
+          base: "master",
+          sonarProjectKey: "antonyjoseph2111_actual",
+          installCommand: "corepack yarn install --immutable",
+          preflightTestCommand: "yarn workspace @actual-app/sync-server test",
+          testCommand: "yarn test",
+          installTimeoutMinutes: 12,
+          testTimeoutMinutes: 20,
+          gateTimeoutMinutes: 35,
+          maxInFlightPrs: 6,
+          packages: {
+            "./packages/loot-core/": {
+              commands: ["yarn workspace @actual-app/core test:node", "yarn workspace @actual-app/core test:web"],
+              typecheck: "yarn workspace @actual-app/core typecheck",
+              timeoutMinutes: 15,
+            },
+            "packages/sync-server": {
+              commands: "yarn workspace @actual-app/sync-server test",
+            },
+          },
+        },
+      ],
+    });
+    const actual = repoNamed(config, "actual");
+    expect(actual).toMatchObject({
+      owner: "antonyjoseph2111",
+      repo: "actual",
+      fork: "antonyjoseph2111/actual",
+      base: "master",
+      defaultBranch: "master",
+      cloneUrl: "https://github.com/antonyjoseph2111/actual.git",
+      installCommand: "corepack yarn install --immutable",
+      preflightTestCommand: "yarn workspace @actual-app/sync-server test",
+      installTimeoutMs: 12 * 60_000,
+      testTimeoutMs: 20 * 60_000,
+      gateTimeoutMs: 35 * 60_000,
+      maxInFlightPrs: 6,
+    });
+    expect(actual.packages).toEqual([
+      {
+        prefix: "packages/loot-core",
+        commands: ["yarn workspace @actual-app/core test:node", "yarn workspace @actual-app/core test:web"],
+        typecheck: "yarn workspace @actual-app/core typecheck",
+        timeoutMs: 15 * 60_000,
+      },
+      {
+        prefix: "packages/sync-server",
+        commands: ["yarn workspace @actual-app/sync-server test"],
+      },
+    ]);
+  });
+
+  it("selectPackageTests maps touched paths to package commands + typechecks, or falls back to default", () => {
+    const config = parseNightshiftConfig({
+      repos: [
+        {
+          name: "actual",
+          fork: "antonyjoseph2111/actual",
+          sonarProjectKey: "antonyjoseph2111_actual",
+          defaultBranch: "master",
+          testCommand: "yarn test",
+          testTimeoutMinutes: 20,
+          packages: {
+            "packages/loot-core": {
+              commands: ["yarn core:node", "yarn core:web"],
+              typecheck: "yarn core:tc",
+              timeoutMinutes: 15,
+            },
+            "packages/sync-server": {
+              commands: ["yarn server:test"],
+            },
+          },
+        },
+      ],
+    });
+    const actual = repoNamed(config, "actual");
+
+    expect(selectPackageTests(actual, ["packages/loot-core/src/a.ts"]).commands).toEqual([
+      { command: "yarn core:tc", timeoutMs: 15 * 60_000 },
+      { command: "yarn core:node", timeoutMs: 15 * 60_000 },
+      { command: "yarn core:web", timeoutMs: 15 * 60_000 },
+    ]);
+    expect(selectPackageTests(actual, ["packages/loot-core/src/a.ts", "packages/sync-server/src/b.ts"]).commands).toEqual([
+      { command: "yarn core:tc", timeoutMs: 15 * 60_000 },
+      { command: "yarn core:node", timeoutMs: 15 * 60_000 },
+      { command: "yarn core:web", timeoutMs: 15 * 60_000 },
+      { command: "yarn server:test", timeoutMs: 20 * 60_000 },
+    ]);
+    // Prefix boundary: packages/loot-core-extra must NOT match packages/loot-core
+    expect(selectPackageTests(actual, ["packages/loot-core-extra/src/a.ts"]).commands).toEqual([
+      { command: "yarn test", timeoutMs: 20 * 60_000 },
+    ]);
+    expect(selectPackageTests(actual, ["README.md"]).commands).toEqual([
+      { command: "yarn test", timeoutMs: 20 * 60_000 },
+    ]);
+    expect(testPromptCommandForIssue(actual, "packages/loot-core/src/a.ts")).toBe("yarn core:tc && yarn core:node && yarn core:web");
+    expect(testPromptCommandForIssue(actual, "README.md")).toBe("yarn test");
   });
 
   it("names a bad count or section", () => {
@@ -80,8 +220,28 @@ limits:
 });
 
 describe("loadNightshiftConfig", () => {
-  it("the repo's nightshift.yaml holds the documented models and limits", () => {
-    expect(loadNightshiftConfig(REPO_CONFIG)).toEqual(DEFAULT_CONFIG);
+  it("the repo's nightshift.yaml holds the documented models, limits, and actual monorepo config", () => {
+    const cfg = loadNightshiftConfig(REPO_CONFIG);
+    expect(cfg.models).toEqual(DEFAULT_CONFIG.models);
+    expect(cfg.limits).toEqual(DEFAULT_CONFIG.limits);
+    expect(cfg.sonarFix).toEqual(DEFAULT_CONFIG.sonarFix);
+    expect(cfg.budget).toEqual(DEFAULT_CONFIG.budget);
+    const actual = repoNamed(cfg, "actual");
+    expect(actual).toMatchObject({
+      owner: "antonyjoseph2111",
+      repo: "actual",
+      fork: "antonyjoseph2111/actual",
+      base: "master",
+      defaultBranch: "master",
+      sonarProjectKey: "antonyjoseph2111_actual",
+      gateTimeoutMs: 30 * 60_000,
+      maxInFlightPrs: 4,
+    });
+    expect(actual.packages.map((p) => p.prefix)).toEqual([
+      "packages/loot-core",
+      "packages/desktop-client",
+      "packages/sync-server",
+    ]);
   });
 
   it("reads a file, and falls back to the defaults when there is none", () => {

@@ -44,10 +44,34 @@ export interface GitHubClient {
   addComment(repo: string, prNumber: number, body: string): Promise<void>;
 }
 
+export interface AllowedPrTarget {
+  readonly repo: string;
+  readonly base?: string;
+}
+
 export interface GitHubConfig {
   readonly token: string;
   readonly apiUrl?: string;
   readonly timeoutMs?: number;
+  /** When set, every PR operation targeting a repo/base outside this allowlist is refused. */
+  readonly allowedTargets?: readonly AllowedPrTarget[];
+}
+
+/** Refuses any GitHub PR target or base branch that does not match the configured fork allowlist. */
+export function assertAllowedTarget(
+  allowedTargets: readonly AllowedPrTarget[] | undefined,
+  repo: string,
+  base?: string,
+): void {
+  if (allowedTargets === undefined) return;
+  const target = allowedTargets.find((t) => t.repo === repo);
+  if (target === undefined) {
+    const allowed = allowedTargets.map((t) => t.repo).join(", ") || "none";
+    throw new Error(`fork safety: refused GitHub PR operation targeting "${repo}" (allowed: ${allowed})`);
+  }
+  if (base !== undefined && target.base !== undefined && target.base !== base) {
+    throw new Error(`fork safety: refused PR base "${base}" on "${repo}" (expected "${target.base}")`);
+  }
 }
 
 /** Reads GITHUB_TOKEN (and optional GITHUB_API_URL). The error names the variable, never a value. */
@@ -110,6 +134,7 @@ export function createGitHubClient(config: GitHubConfig, fetchImpl: HttpFetch = 
   }
   return {
     async findOpenPullRequest(repo, branch) {
+      assertAllowedTarget(config.allowedTargets, repo);
       const [owner] = splitRepo(repo);
       const head = encodeURIComponent(`${owner}:${branch}`);
       const pulls = await call("GET", `/repos/${repo}/pulls?state=open&head=${head}&per_page=10`);
@@ -117,16 +142,24 @@ export function createGitHubClient(config: GitHubConfig, fetchImpl: HttpFetch = 
       return first === undefined ? undefined : toPullRequest(first);
     },
     async createPullRequest(repo, input) {
+      assertAllowedTarget(config.allowedTargets, repo, input.base);
+      const [owner] = splitRepo(repo);
+      if (input.head.includes(":") && !input.head.startsWith(`${owner}:`)) {
+        throw new Error(`fork safety: refused cross-repo PR head "${input.head}" on "${repo}"`);
+      }
       return toPullRequest(await call("POST", `/repos/${repo}/pulls`, input));
     },
     async closePullRequest(repo, prNumber) {
+      assertAllowedTarget(config.allowedTargets, repo);
       await call("PATCH", `/repos/${repo}/pulls/${prNumber}`, { state: "closed" });
     },
     async listComments(repo, prNumber) {
+      assertAllowedTarget(config.allowedTargets, repo);
       const comments = await call("GET", `/repos/${repo}/issues/${prNumber}/comments?per_page=100`);
       return (Array.isArray(comments) ? comments : []).flatMap((c: { body?: unknown }) => (typeof c?.body === "string" ? [c.body] : []));
     },
     async addComment(repo, prNumber, body) {
+      assertAllowedTarget(config.allowedTargets, repo);
       await call("POST", `/repos/${repo}/issues/${prNumber}/comments`, { body });
     },
   };

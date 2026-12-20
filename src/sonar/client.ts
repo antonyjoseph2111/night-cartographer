@@ -14,7 +14,7 @@ import {
   parseIssues,
   totalOf,
 } from "./parse.js";
-import type { ComponentMeasures, PrGateResult, QualityMetricSet, SonarHotspot, SonarIssue, SonarMeasures, SonarSnapshot } from "./types.js";
+import type { ComponentMeasures, PrGateCheck, PrGateResult, QualityMetricSet, SonarHotspot, SonarIssue, SonarMeasures, SonarSnapshot } from "./types.js";
 
 /** Sonar search endpoints refuse results past the 10,000th. */
 export const SEARCH_RESULT_CAP = 10_000;
@@ -26,7 +26,9 @@ export interface PollOptions {
   readonly factor: number;
 }
 
-export const DEFAULT_POLL: PollOptions = { timeoutMs: 15 * 60_000, initialDelayMs: 5_000, maxDelayMs: 60_000, factor: 2 };
+export const DEFAULT_PR_GATE_TIMEOUT_MS = 30 * 60_000;
+
+export const DEFAULT_POLL: PollOptions = { timeoutMs: DEFAULT_PR_GATE_TIMEOUT_MS, initialDelayMs: 5_000, maxDelayMs: 60_000, factor: 2 };
 
 export interface SonarClientOptions {
   readonly http: SonarHttp;
@@ -51,6 +53,7 @@ export interface PrGateOptions extends Partial<PollOptions> {
 
 export interface SonarClient {
   sweep(projectKey: string): Promise<SonarSnapshot>;
+  checkPrGate(projectKey: string, prNumber: number, options?: Pick<PrGateOptions, "commitSha" | "analyzedAfter">): Promise<PrGateCheck>;
   prGate(projectKey: string, prNumber: number, options?: PrGateOptions): Promise<PrGateResult>;
 }
 
@@ -184,37 +187,51 @@ export function createSonarClient(options: SonarClientOptions): SonarClient {
       };
     },
 
+    async checkPrGate(projectKey, prNumber, gateOptions = {}) {
+      const { commitSha, analyzedAfter } = gateOptions;
+      const pullRequest = String(prNumber);
+      const needsFresh = commitSha !== undefined || analyzedAfter !== undefined;
+      if (needsFresh) {
+        const body = await http.get("api/project_pull_requests/list", { project: projectKey });
+        const ok = prAnalysisFresh(body, pullRequest, {
+          ...(commitSha === undefined ? {} : { commitSha }),
+          ...(analyzedAfter === undefined ? {} : { analyzedAfter }),
+        });
+        if (!ok) {
+          log(`sonar ${projectKey} PR ${pullRequest}: latest push not analysed yet; waiting`);
+          return { status: "PENDING", conditions: [], newIssues: [] };
+        }
+      }
+      try {
+        const gate = parseGate(await http.get("api/qualitygates/project_status", { projectKey, pullRequest }));
+        const status = gateOutcome(gate.status);
+        if (status === undefined) {
+          log(`sonar ${projectKey} PR ${pullRequest}: gate status ${gate.status ?? "missing"}; waiting`);
+          return { status: "PENDING", conditions: gate.conditions, newIssues: [] };
+        }
+        const newIssues: SonarIssue[] = (await searchIssues(projectKey, { pullRequest })).items;
+        return { status, conditions: gate.conditions, newIssues };
+      } catch (error) {
+        if (!isPending(error)) throw error;
+        log(`sonar ${projectKey} PR ${pullRequest}: ${(error as Error).message}; waiting`);
+        return { status: "PENDING", conditions: [], newIssues: [] };
+      }
+    },
+
     async prGate(projectKey, prNumber, gateOptions = {}) {
       const { commitSha, analyzedAfter, ...pollOverrides } = gateOptions;
       const poll: PollOptions = { ...DEFAULT_POLL, ...options.poll, ...pollOverrides };
       const pullRequest = String(prNumber);
-      const needsFresh = commitSha !== undefined || analyzedAfter !== undefined;
-      const fresh = async (): Promise<boolean> => {
-        if (!needsFresh) return true;
-        const body = await http.get("api/project_pull_requests/list", { project: projectKey });
-        const ok = prAnalysisFresh(body, pullRequest, { ...(commitSha === undefined ? {} : { commitSha }), ...(analyzedAfter === undefined ? {} : { analyzedAfter }) });
-        if (!ok) log(`sonar ${projectKey} PR ${pullRequest}: latest push not analysed yet; waiting`);
-        return ok;
+      const freshExpect = {
+        ...(commitSha === undefined ? {} : { commitSha }),
+        ...(analyzedAfter === undefined ? {} : { analyzedAfter }),
       };
       const started = now();
       let delay = poll.initialDelayMs;
       for (let polls = 1; ; polls++) {
-        let status: "OK" | "ERROR" | undefined;
-        let conditions: PrGateResult["conditions"] = [];
-        try {
-          const gate = (await fresh())
-            ? parseGate(await http.get("api/qualitygates/project_status", { projectKey, pullRequest }))
-            : { status: undefined, conditions: [], stale: true };
-          status = gateOutcome(gate.status);
-          conditions = gate.conditions;
-          if (status === undefined && !("stale" in gate)) log(`sonar ${projectKey} PR ${pullRequest}: gate status ${gate.status ?? "missing"}; waiting`);
-        } catch (error) {
-          if (!isPending(error)) throw error;
-          log(`sonar ${projectKey} PR ${pullRequest}: ${(error as Error).message}; waiting`);
-        }
-        if (status !== undefined) {
-          const newIssues: SonarIssue[] = (await searchIssues(projectKey, { pullRequest })).items;
-          return { status, conditions, newIssues, polls };
+        const check = await this.checkPrGate(projectKey, prNumber, freshExpect);
+        if (check.status !== "PENDING") {
+          return { status: check.status, conditions: check.conditions, newIssues: check.newIssues, polls };
         }
         const remaining = poll.timeoutMs - (now() - started);
         if (remaining <= 0) {

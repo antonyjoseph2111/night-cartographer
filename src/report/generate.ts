@@ -67,12 +67,14 @@ export async function postToDiscord(
 /** The facts the opener prompt may use: counts and outcomes only, no free text from the log. */
 export function openerFacts(facts: NightFacts): Record<string, number | string> {
   const tried = facts.fixJobs.filter((j) => j.tried);
+  const gateNeverAnswered = tried.filter((j) => j.result === "gate timeout" || j.result === "gate never answered").length;
   return {
     issues_tried: tried.length,
     fixed_with_green_gate: tried.filter((j) => j.result === "passed").length,
     rejected_by_gate: tried.filter((j) => j.result === "rejected by gate").length,
     repaired_after_gate_rejection: tried.filter((j) => j.result === "passed" && j.gates.some((g) => g.status === "ERROR")).length,
-    failed: tried.filter((j) => j.error !== undefined || j.result === "tests failing" || j.result === "gate timeout").length,
+    failed: tried.filter((j) => j.error !== undefined || j.result === "tests failing").length,
+    ...(gateNeverAnswered > 0 ? { gate_never_answered: gateNeverAnswered } : {}),
     restarts: facts.restarts.length,
     usage_limit_waits: facts.limits.length,
     ending: facts.ending,
