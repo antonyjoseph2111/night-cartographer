@@ -55,6 +55,8 @@ export class TirionLimited extends StepParked {
     resumeAt: number,
     /** True when `resumeAt` is the reset time Tirion reported, false for the default wait. */
     readonly reportedReset: boolean,
+    /** The `profile/model` that hit the limit, when known. */
+    readonly model?: string,
   ) {
     super(
       `${stepId}: usage limit: ${reason}`,
@@ -108,7 +110,8 @@ export function tirionStep(options: TirionStepOptions): SagaStep {
         if (decision.kind === "succeeded") return toStepResult(decision.result, attempt);
         if (decision.kind === "limited") {
           const resumeAt = decision.resetAt ?? at + (options.defaultLimitWaitMs ?? DEFAULT_LIMIT_WAIT_MS);
-          throw new TirionLimited(options.stepId, decision.reason, resumeAt, decision.resetAt !== undefined);
+          const model = `${options.providerProfile ?? TIRION_DEFAULTS.providerProfile}/${options.baseModel ?? TIRION_DEFAULTS.baseModel}`;
+          throw new TirionLimited(options.stepId, decision.reason, resumeAt, decision.resetAt !== undefined, model);
         }
         if (decision.kind === "failed" || attempt >= maxAttempts) {
           throw new Error(`${options.stepId}: ${decision.reason} (attempt ${attempt} of ${maxAttempts})`);

@@ -45,6 +45,8 @@ export interface ProcessDeps {
   readonly maxLimitWaitMs?: number;
   /** Checked after leasing a job and before its saga runs. */
   readonly admit?: AdmitJob;
+  /** Called with every outcome but `idle` (the run log records them). */
+  readonly onOutcome?: (outcome: ProcessOutcome) => void;
 }
 
 export type ProcessOutcome =
@@ -194,6 +196,7 @@ export async function drainQueue(deps: ProcessDeps, options: DrainOptions): Prom
       continue;
     }
     deps.log?.(describeOutcome(outcome));
+    deps.onOutcome?.(outcome);
     outcomes.push(outcome);
   }
 }

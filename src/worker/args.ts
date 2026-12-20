@@ -17,12 +17,14 @@ export interface WorkerArgs {
   readonly tirionBin?: string;
   /** Submit tonight's sonar sweep for this repo (`all`: every repo in nightshift.yaml) on startup. */
   readonly sweep?: string;
+  /** Write the morning report (and post it to Discord when configured) once the queue is drained. */
+  readonly report?: boolean;
 }
 
 export function parseWorkerArgs(argv: readonly string[]): WorkerArgs {
   const flags = parseFlags(argv, {
     values: ["data", "log", "step-ms", "poll-ms", "demo-job", "job", "config", "tirion-bin", "sweep"],
-    switches: ["exit-when-idle"],
+    switches: ["exit-when-idle", "report"],
   });
   const dataDir = requireFlag(flags, "data");
   const demoJobId = flags.values.get("demo-job");
@@ -40,5 +42,6 @@ export function parseWorkerArgs(argv: readonly string[]): WorkerArgs {
     configPath: flags.values.get("config") ?? "nightshift.yaml",
     ...(tirionBin === undefined ? {} : { tirionBin }),
     ...(sweep === undefined ? {} : { sweep }),
+    ...(flags.switches.has("report") ? { report: true } : {}),
   };
 }
