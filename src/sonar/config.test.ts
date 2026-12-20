@@ -26,6 +26,14 @@ describe("loadSonarConfig", () => {
     );
   });
 
+  it("trims a long run of trailing slashes fast (S8786)", () => {
+    const host = `https://h${"/".repeat(200_000)}x${"/".repeat(200_000)}`;
+    const started = performance.now();
+    const { baseUrl } = loadSonarConfig({ SONAR_TOKEN: "t", SONAR_ORGANIZATION: "o", SONAR_HOST_URL: host });
+    expect(performance.now() - started).toBeLessThan(200);
+    expect(baseUrl).toBe(`https://h${"/".repeat(200_000)}x`);
+  });
+
   it("names a missing variable but never prints the token", () => {
     expect(() => loadSonarConfig({ SONAR_ORGANIZATION: "o" })).toThrow("SONAR_TOKEN is not set");
     expect(() => loadSonarConfig({ SONAR_TOKEN: "s3cret", SONAR_ORGANIZATION: "  " })).toThrow(/^SONAR_ORGANIZATION is not set$/);
@@ -47,6 +55,20 @@ describe("parseSonarProperties", () => {
       "sonar.organization": "acme",
       "sonar.empty": "",
     });
+  });
+
+  it("parses long adversarial lines fast (S8786)", () => {
+    const n = 200_000;
+    const text = [
+      `k${" ".repeat(n)}x`,
+      `${"a".repeat(n)}`,
+      `long${"\t".repeat(n)}=${" ".repeat(n)}v${" ".repeat(n)}w`,
+      `bad=${" ".repeat(n)}v\u2028w`,
+    ].join("\n");
+    const started = performance.now();
+    const parsed = parseSonarProperties(text);
+    expect(performance.now() - started).toBeLessThan(200);
+    expect(parsed).toEqual({ long: `v${" ".repeat(n)}w` });
   });
 });
 

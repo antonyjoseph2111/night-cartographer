@@ -10,6 +10,14 @@ describe("buildUrl", () => {
     );
     expect(buildUrl("https://host/sonar", "api/x")).toBe("https://host/sonar/api/x");
   });
+
+  it("trims long runs of leading and trailing slashes fast (S8786)", () => {
+    const slashes = "/".repeat(200_000);
+    const started = performance.now();
+    const url = buildUrl(`https://h${slashes}x${slashes}`, `${slashes}api/x`);
+    expect(performance.now() - started).toBeLessThan(200);
+    expect(url.endsWith("/x/api/x")).toBe(true);
+  });
 });
 
 describe("errorDetail", () => {

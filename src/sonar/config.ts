@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { splitPropertyLine, trimTrailingSlashes } from "./strings.js";
 
 export const SONAR_CLOUD_URL = "https://sonarcloud.io";
 
@@ -22,8 +23,8 @@ const required = (env: Env, name: string): string => {
 export function loadSonarConfig(env: Env): SonarConfig {
   const token = required(env, "SONAR_TOKEN");
   const organization = required(env, "SONAR_ORGANIZATION");
-  const baseUrl = (env["SONAR_HOST_URL"]?.trim() || SONAR_CLOUD_URL).replace(/\/+$/, "");
-  return { baseUrl, token, organization };
+  const baseUrl = (env["SONAR_HOST_URL"]?.trim() || SONAR_CLOUD_URL);
+  return { baseUrl: trimTrailingSlashes(baseUrl), token, organization };
 }
 
 /** A loggable view of the config: the token is reduced to whether it is set. */
@@ -37,8 +38,8 @@ export function parseSonarProperties(text: string): Record<string, string> {
   for (const raw of text.split(/\r?\n/)) {
     const line = raw.trim();
     if (line === "" || line.startsWith("#") || line.startsWith("!")) continue;
-    const match = /^([^=:\s]+)\s*[=:]\s*(.*)$/.exec(line);
-    if (match?.[1] !== undefined) result[match[1]] = (match[2] ?? "").trim();
+    const entry = splitPropertyLine(line);
+    if (entry !== undefined) result[entry.key] = entry.value;
   }
   return result;
 }

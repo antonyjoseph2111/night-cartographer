@@ -1,4 +1,5 @@
 import type { SonarConfig } from "./config.js";
+import { trimLeadingSlashes, trimTrailingSlashes } from "./strings.js";
 
 /** The slice of a fetch Response the client reads. */
 export interface SonarFetchResponse {
@@ -32,7 +33,7 @@ export class SonarApiError extends Error {
 }
 
 export function buildUrl(baseUrl: string, path: string, params: QueryParams = {}): string {
-  const url = new URL(path.replace(/^\/+/, ""), `${baseUrl.replace(/\/+$/, "")}/`);
+  const url = new URL(trimLeadingSlashes(path), `${trimTrailingSlashes(baseUrl)}/`);
   for (const [key, value] of Object.entries(params)) {
     if (value !== undefined) url.searchParams.set(key, String(value));
   }
