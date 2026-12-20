@@ -5,6 +5,7 @@ import { InMemoryOmegaDurableTaskJournalStore } from "@future-agi/omega-core";
 import { DEFAULT_CONFIG, parseNightshiftConfig } from "../config/nightshift.js";
 import { FAKE_TIRION, makeGitRepo, tempDir } from "../test-helpers.js";
 import { processNextJob, type ProcessDeps } from "../worker/process.js";
+import { openFallbackBudget, type TirionBudget } from "../gatekeeper/budget.js";
 import { openJobQueue, submitJob } from "./queue.js";
 import { TIRION_JOB_TYPE, parseTirionPayload, selectModel, tirionJob } from "./tirion-job.js";
 
@@ -14,7 +15,7 @@ const START = Date.parse("2026-12-20T03:00:00Z");
 const MIN = 60_000;
 
 /** A worker on a fake clock running tirion jobs against the fake tirion. */
-function setup(mode: string, config = DEFAULT_CONFIG) {
+function setup(mode: string, config = DEFAULT_CONFIG, fallbackBudget?: TirionBudget) {
   const dir = tempDir();
   const worktree = makeGitRepo();
   const argsLog = join(dir, "args.log");
@@ -30,12 +31,14 @@ function setup(mode: string, config = DEFAULT_CONFIG) {
     queue,
     journal: new InMemoryOmegaDurableTaskJournalStore(),
     handlers: {
-      [TIRION_JOB_TYPE]: (job, context) => tirionJob(job, context, { config, stateDir: join(dir, "state"), bin: FAKE_TIRION, log, now }),
+      [TIRION_JOB_TYPE]: (job, context) =>
+        tirionJob(job, context, { config, stateDir: join(dir, "state"), ...(fallbackBudget === undefined ? {} : { fallbackBudget }), bin: FAKE_TIRION, log, now }),
     },
     workerId: "w",
     log,
     now,
     maxLimitWaitMs: config.limits.maxWaitMs,
+    ...(fallbackBudget === undefined ? {} : { fallbackBudget }),
   };
   const { item } = submitJob(queue, {
     type: TIRION_JOB_TYPE,
@@ -86,22 +89,22 @@ describe("tirion job on a usage limit", () => {
 
   it("runs on the fallback model once it has been limited longer than the max wait", async () => {
     vi.stubEnv("FAKE_TIRION_RESET_AT", "2026-12-20T09:00:00Z"); // 6 hours away
-    vi.stubEnv("FAKE_TIRION_OK_MODEL", "gemini-4-hydrogen");
+    vi.stubEnv("FAKE_TIRION_OK_MODEL", "gemini-3.8-flash");
     const { queue, deps, item, messages, models, advance } = setup("limited");
 
-    // the reset is past the 20 min max wait, so the job comes back when the max wait ends
+    // the reset is past the 45 min max wait, so the job comes back when the max wait ends
     expect(await processNextJob(deps)).toMatchObject({
       kind: "limited",
-      until: START + 20 * MIN,
+      until: START + 45 * MIN,
       why: "max limit wait ends then; runs on the fallback model",
     });
-    advance(20 * MIN);
+    advance(45 * MIN);
     expect(await processNextJob(deps)).toMatchObject({ kind: "done", jobId: "fix-1" });
     expect(queue.get(item.id)?.state).toBe("done");
-    expect(models()).toEqual(["claude-sonnet-5-5", "gemini-4-hydrogen"]);
+    expect(models()).toEqual(["claude-sonnet-5-5", "gemini-3.8-flash"]);
     expect(messages).toContain(
-      "job fix-1 limited since 2026-12-20T03:00:00.000Z (20 min, max wait 20 min): " +
-        "running fixer on fallback model google/gemini-4-hydrogen instead of claude-plan/claude-sonnet-5-5",
+      "job fix-1 limited since 2026-12-20T03:00:00.000Z (45 min, max wait 45 min): " +
+        "running fixer on fallback model google/gemini-3.8-flash instead of claude-plan/claude-sonnet-5-5",
     );
   });
 
@@ -118,13 +121,74 @@ describe("tirion job on a usage limit", () => {
 
   it("a fallback that is also limited waits again instead of spinning", async () => {
     const { deps, models, advance } = setup("limited");
-    for (let waited = 0; waited < 20; waited += 15) {
+    for (let waited = 0; waited < 45; waited += 15) {
       expect((await processNextJob(deps)).kind).toBe("limited");
       advance(15 * MIN);
     }
-    expect(await processNextJob(deps)).toMatchObject({ kind: "limited", until: START + 45 * MIN });
+    expect(await processNextJob(deps)).toMatchObject({ kind: "limited", until: START + 60 * MIN });
     expect(await processNextJob(deps)).toEqual({ kind: "idle" });
-    expect(models().at(-1)).toBe("gemini-4-hydrogen");
+    expect(models().at(-1)).toBe("gemini-3.8-flash");
+  });
+
+  it("stops falling back once max_fallback_runs_per_night is reached and waits for reset with no max wait", async () => {
+    vi.stubEnv("FAKE_TIRION_RESET_AT", "2026-12-20T09:00:00Z");
+    const budgetDir = tempDir();
+    const fb = openFallbackBudget({ maxRuns: 1, dir: budgetDir, now: START });
+    expect(await fb.take("prior-fallback")).toBe(true);
+    // Simulate restart by reopening from disk
+    const restartedFb = openFallbackBudget({ maxRuns: 1, dir: budgetDir, now: START });
+    expect(restartedFb.used()).toBe(1);
+    expect(restartedFb.hasRoom()).toBe(false);
+
+    const { deps, models, messages, advance } = setup("limited", DEFAULT_CONFIG, restartedFb);
+    expect(await processNextJob(deps)).toEqual({
+      kind: "limited",
+      jobId: "fix-1",
+      reason: "fixer: usage limit: You've hit your usage limit for claude-sonnet-5-5; resets at 2026-12-20T09:00:00Z",
+      until: Date.parse("2026-12-20T09:00:00Z"),
+      why: "fallback budget used up (1/1), waiting for the Claude limit to reset",
+    });
+    expect(models()).toEqual(["claude-sonnet-5-5"]);
+    expect(messages.some((m) => m.includes("fallback budget used up (1/1), waiting for the Claude limit to reset"))).toBe(true);
+
+    // Even after 45 min + reset, selectModel does not switch to fallback while fallback budget is spent
+    advance(6 * 60 * MIN);
+    expect(await processNextJob(deps)).toMatchObject({
+      kind: "limited",
+      why: "fallback budget used up (1/1), waiting for the Claude limit to reset",
+    });
+    expect(models()).toEqual(["claude-sonnet-5-5", "claude-sonnet-5-5"]);
+  });
+
+  it("tirionJob counts fallback runs against fallbackBudget and stays on primary if take fails", async () => {
+    vi.stubEnv("FAKE_TIRION_RESET_AT", "2026-12-20T09:00:00Z");
+    vi.stubEnv("FAKE_TIRION_OK_MODEL", "gemini-3.8-flash");
+    const budgetDir = tempDir();
+    const fb = openFallbackBudget({ maxRuns: 1, dir: budgetDir, now: START });
+    const { deps, models, advance } = setup("limited", DEFAULT_CONFIG, fb);
+    expect(await processNextJob(deps)).toMatchObject({ kind: "limited", until: START + 45 * MIN });
+    advance(45 * MIN);
+    expect(await processNextJob(deps)).toMatchObject({ kind: "done", jobId: "fix-1" });
+    expect(fb.used()).toBe(1);
+    expect(models()).toEqual(["claude-sonnet-5-5", "gemini-3.8-flash"]);
+
+    // Concurrent race: hasRoom() returns true during selectModel, then take() returns false at run time
+    const raceMessages: string[] = [];
+    const racyFb: TirionBudget = {
+      max: 1,
+      night: "2026-12-19",
+      used: () => 1,
+      hasRoom: () => true,
+      take: async () => false,
+    };
+    const worktree = makeGitRepo();
+    const steps = tirionJob(
+      { type: TIRION_JOB_TYPE, repo: "demo", step_id: "race-1", payload: { agent: "fixer", worktree, prompt_file: join(budgetDir, "p.md") } },
+      { now: START, limitedSince: START - 50 * MIN },
+      { config: DEFAULT_CONFIG, stateDir: join(budgetDir, "state"), fallbackBudget: racyFb, bin: FAKE_TIRION, log: (m) => void raceMessages.push(m) },
+    );
+    await expect(steps[0]!.run({ stepId: "fixer", idempotencyKey: "k" })).rejects.toThrow("usage limit");
+    expect(raceMessages.some((m) => m.includes("fallback budget used up (1/1)"))).toBe(true);
   });
 });
 
@@ -171,11 +235,16 @@ describe("parseTirionPayload", () => {
 
 describe("selectModel", () => {
   it("switches to the fallback at the max wait, not before", () => {
-    const at = (limitedFor: number | undefined) =>
-      selectModel(DEFAULT_CONFIG, "mapper", { now: START, limitedSince: limitedFor === undefined ? undefined : START - limitedFor });
+    const at = (limitedFor: number | undefined, fb?: Pick<TirionBudget, "hasRoom">) =>
+      selectModel(DEFAULT_CONFIG, "mapper", { now: START, limitedSince: limitedFor === undefined ? undefined : START - limitedFor }, fb);
     expect(at(undefined)).toEqual({ choice: { profile: "claude-plan", model: "claude-haiku-5-5" }, fallback: false });
-    expect(at(20 * MIN - 1).fallback).toBe(false);
-    expect(at(20 * MIN)).toEqual({ choice: { profile: "google", model: "gemini-4-hydrogen" }, fallback: true });
+    expect(at(45 * MIN - 1).fallback).toBe(false);
+    expect(at(45 * MIN)).toEqual({ choice: { profile: "google", model: "gemini-3.8-flash" }, fallback: true });
+    expect(at(45 * MIN, { hasRoom: () => false })).toEqual({
+      choice: { profile: "claude-plan", model: "claude-haiku-5-5" },
+      fallback: false,
+      fallbackExhausted: true,
+    });
   });
 });
 

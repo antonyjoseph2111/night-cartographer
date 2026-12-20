@@ -147,13 +147,14 @@ function timeline(facts: NightFacts, tz: string): Timed[] {
   }
   for (const wait of facts.limits) {
     const times = wait.times > 1 ? ` (${wait.times} times)` : "";
+    const note = wait.note === undefined ? "" : `${wait.note}; `;
     const after =
       wait.resumedAt !== undefined
         ? `waited ${formatDuration(wait.resumedAt - wait.at)}, then carried on.`
         : wait.until === undefined
           ? "still waiting when the log ends."
           : `still waiting when the log ends (until ${t(wait.until)}).`;
-    items.push({ at: wait.at, text: `${t(wait.at)}: hit the usage limit on ${wait.model ?? "my model"}${times} during ${jobName(facts, wait.jobId)}; ${after}` });
+    items.push({ at: wait.at, text: `${t(wait.at)}: hit the usage limit on ${wait.model ?? "my model"}${times} during ${jobName(facts, wait.jobId)}; ${note}${after}` });
   }
   for (const fallback of facts.fallbacks) {
     const after = fallback.limitedForMs === undefined ? "" : ` after ${formatDuration(fallback.limitedForMs)}`;
@@ -268,6 +269,7 @@ function details(facts: NightFacts, events: readonly Timed[], wrong: readonly st
     `- End: ${t(facts.end)}, ${ended}`,
     `- Duration: ${facts.start === undefined || facts.end === undefined ? "—" : formatDuration(facts.end - facts.start)}`,
     `- Tirion runs used: ${facts.budget === undefined ? "unknown" : `${facts.budget.used} of ${facts.budget.max}`}`,
+    ...(facts.fallbackBudget === undefined ? [] : [`- Fallback runs used: ${facts.fallbackBudget.used} of ${facts.fallbackBudget.max}`]),
     `- Models: ${facts.models.length === 0 ? "none" : facts.models.join(", ")}`,
     `- Omega durable run: ${runs === "" ? "none recorded" : runs}`,
     `- Restarts recovered: ${facts.restarts.length}`,

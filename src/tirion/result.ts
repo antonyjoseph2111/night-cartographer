@@ -106,7 +106,7 @@ export const TIRION_DEFAULTS = {
   bin: "tirion",
   timeoutSec: 1200,
   providerProfile: "google",
-  baseModel: "gemini-4-hydrogen",
+  baseModel: "gemini-3.8-flash",
   maxAttempts: 3,
 } as const;
 

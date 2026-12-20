@@ -69,14 +69,13 @@ export function recordedRuns(file: string): number {
   return existsSync(file) ? readFileSync(file, "utf8").split("\n").filter((line) => line.trim() !== "").length : 0;
 }
 
-/** A per-night cap on Tirion runs, enforced by an Omega spend-budget ledger. */
-export function openTirionBudget(options: TirionBudgetOptions): TirionBudget {
+function openRunLedger(options: TirionBudgetOptions & { readonly kind: string }): TirionBudget {
   const night = nightKey(options.now);
   mkdirSync(options.dir, { recursive: true });
-  const file = join(options.dir, `tirion-runs-${night}.jsonl`);
+  const file = join(options.dir, `${options.kind}-${night}.jsonl`);
   let label = "";
   const ledger: OmegaSpendBudgetLedger = createSpendBudgetLedger({
-    id: `tirion-runs-${night}`,
+    id: `${options.kind}-${night}`,
     policy: { maxRunTokens: options.maxRuns * TOKENS_PER_RUN, reserveOutputTokens: 1 },
     initialSpend: spendOf(recordedRuns(file)),
     onSettle: () => appendFileSync(file, `${JSON.stringify({ at: new Date().toISOString(), label })}\n`),
@@ -99,4 +98,14 @@ export function openTirionBudget(options: TirionBudgetOptions): TirionBudget {
       }
     },
   };
+}
+
+/** A per-night cap on Tirion runs, enforced by an Omega spend-budget ledger. */
+export function openTirionBudget(options: TirionBudgetOptions): TirionBudget {
+  return openRunLedger({ ...options, kind: "tirion-runs" });
+}
+
+/** A per-night cap on Tirion runs executed on the fallback model, persisted alongside `openTirionBudget`. */
+export function openFallbackBudget(options: TirionBudgetOptions): TirionBudget {
+  return openRunLedger({ ...options, kind: "fallback-runs" });
 }

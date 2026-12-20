@@ -35,13 +35,13 @@ describe("repos, sonar_fix and budget", () => {
   };
 
   it("reads repos with a default clone URL, and the fix and budget settings", () => {
-    const config = parseNightshiftConfig({ repos: [repo, { ...repo, name: "b", cloneUrl: " /tmp/fork.git " }], sonar_fix: { top_issues: 3, max_repair_rounds: 0 }, budget: { max_tirion_runs_per_night: 7 } });
+    const config = parseNightshiftConfig({ repos: [repo, { ...repo, name: "b", cloneUrl: " /tmp/fork.git " }], sonar_fix: { top_issues: 3, max_repair_rounds: 0 }, budget: { max_tirion_runs_per_night: 7, max_fallback_runs_per_night: 4 } });
     expect(config.repos).toEqual([
       { ...repo, ...defaults, cloneUrl: "https://github.com/acme/shop.git" },
       { ...repo, ...defaults, name: "b", cloneUrl: "/tmp/fork.git" },
     ]);
     expect(config.sonarFix).toEqual({ topIssues: 3, maxRepairRounds: 0 });
-    expect(config.budget).toEqual({ maxTirionRunsPerNight: 7 });
+    expect(config.budget).toEqual({ maxTirionRunsPerNight: 7, maxFallbackRunsPerNight: 4 });
     expect(repoNamed(config, "b").name).toBe("b");
     expect(() => repoNamed(config, "zz")).toThrow('no repo named "zz" in nightshift.yaml repos');
   });
@@ -174,6 +174,7 @@ describe("repos, sonar_fix and budget", () => {
     expect(() => parseNightshiftConfig({ sonar_fix: { top_issues: 0 } })).toThrow("sonar_fix.top_issues must be an integer >= 1");
     expect(() => parseNightshiftConfig({ sonar_fix: { max_repair_rounds: 1.5 } })).toThrow("sonar_fix.max_repair_rounds must be an integer >= 0");
     expect(() => parseNightshiftConfig({ budget: { max_tirion_runs_per_night: -1 } })).toThrow("budget.max_tirion_runs_per_night must be an integer >= 0");
+    expect(() => parseNightshiftConfig({ budget: { max_fallback_runs_per_night: -1 } })).toThrow("budget.max_fallback_runs_per_night must be an integer >= 0");
     expect(() => parseNightshiftConfig({ budget: [] })).toThrow("budget must be a mapping");
   });
 });

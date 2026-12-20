@@ -97,12 +97,12 @@ describe("sessionIdFrom", () => {
 });
 
 describe("buildTirionArgs", () => {
-  const input = { promptFile: "/t/task.md", worktree: "/w", timeoutSec: 1200, providerProfile: "google", baseModel: "gemini-4-hydrogen" };
+  const input = { promptFile: "/t/task.md", worktree: "/w", timeoutSec: 1200, providerProfile: "google", baseModel: "gemini-3.8-flash" };
 
   it("builds the headless command line", () => {
     expect(buildTirionArgs(input).join(" ")).toBe(
       "--prompt @/t/task.md --cd /w --format result-json --prompt-permission-mode fail-on-ask --timeout 1200 " +
-        "--build-provider-profile google --build-base-model gemini-4-hydrogen --in-process",
+        "--build-provider-profile google --build-base-model gemini-3.8-flash --in-process",
     );
   });
 

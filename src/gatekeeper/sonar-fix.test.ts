@@ -14,7 +14,7 @@ import { createSonarHttp } from "../sonar/http.js";
 import { FAKE_TIRION, noSleep, tempDir, waitFor } from "../test-helpers.js";
 import type { TirionRunner } from "../tirion/runner.js";
 import { drainQueue, processNextJob, type JobHandler, type ProcessDeps, type ProcessOutcome } from "../worker/process.js";
-import { nextNightStart, openTirionBudget } from "./budget.js";
+import { nextNightStart, openFallbackBudget, openTirionBudget } from "./budget.js";
 import { openInFlightTracker } from "./in-flight.js";
 import type { RunLogEvent } from "./run-log.js";
 import {
@@ -293,8 +293,108 @@ describe("fixer model", () => {
     const steps = (deps.handlers[SONAR_FIX_TYPE] as JobHandler)(job, { now: Date.now(), limitedSince: Date.now() - 3 * 3_600_000 });
     const { receipt } = await runSaga({ taskId: "t", epochId: "e", steps, journal: deps.journal });
     expect(receipt.status).toBe("succeeded");
-    expect(s.tirionRuns()[0]).toContain("--build-provider-profile google --build-base-model gemini-4-hydrogen");
-    expect(s.messages).toContain(`job ${FIX_ID} fix-0: limited too long, running on fallback model google/gemini-4-hydrogen`);
+    expect(s.tirionRuns()[0]).toContain("--build-provider-profile google --build-base-model gemini-3.8-flash");
+    expect(s.messages).toContain(`job ${FIX_ID} fix-0: limited too long, running on fallback model google/gemini-3.8-flash`);
+  }, 30_000);
+
+  it("enforces max_fallback_runs_per_night across restarts and waits for Claude reset when exhausted", async () => {
+    const dataDir = tempDir();
+    const fork = makeFork();
+    const budgetDir = join(dataDir, "budget");
+    const clock = Date.parse("2026-12-20T01:00:00Z");
+    const config = parseNightshiftConfig({
+      repos: [{ name: "shop", fork: "acme/shop", sonarProjectKey: PROJECT, testCommand: "true", defaultBranch: "main", cloneUrl: fork }],
+      sonar_fix: { top_issues: 5, max_repair_rounds: 0 },
+      budget: { max_tirion_runs_per_night: 10, max_fallback_runs_per_night: 1 },
+    });
+    const github = fakeGitHub("acme/shop");
+    const issues = [rawIssue("AY-1", PROJECT, "BUG", "MAJOR", 1), rawIssue("AY-2", PROJECT, "BUG", "MAJOR", 2)];
+    const sonar = fakeSonar({ projectKey: PROJECT, issues, gates: ["OK"], fork, branchOf: (n) => github.prs.find((p) => p.number === n)?.head });
+    const sonarClient = createSonarClient({
+      http: createSonarHttp({ baseUrl: "https://sonarcloud.io", token: "sq", organization: "acme" }, sonar.fetch),
+      organization: "acme",
+      sleep: noSleep,
+    });
+    const modelsUsed: string[] = [];
+    const tirionRunner: TirionRunner = async (inv) => {
+      const mIdx = inv.args.indexOf("--build-base-model");
+      const model = mIdx >= 0 ? (inv.args[mIdx + 1] ?? "") : "";
+      modelsUsed.push(model);
+      if (model === "claude-sonnet-5-5") {
+        return {
+          exitCode: 1,
+          signal: null,
+          stderr: "429",
+          stdout: JSON.stringify({
+            schema_version: 1,
+            exit_code: 1,
+            exit_classification: "failure",
+            error: "usage limit; resets at 2026-12-20T08:00:00Z",
+          }),
+        };
+      }
+      const cdIdx = inv.args.indexOf("--cd");
+      writeFileSync(join(cdIdx >= 0 ? (inv.args[cdIdx + 1] ?? "") : "", "README.md"), `fixed by ${model}\n`);
+      return {
+        exitCode: 0,
+        signal: null,
+        stderr: "",
+        stdout: JSON.stringify({ schema_version: 1, exit_code: 0, exit_classification: "success", session_id: "sf", final_text: "ok" }),
+      };
+    };
+
+    const budget = openTirionBudget({ maxRuns: 10, dir: budgetDir, now: clock });
+    let fallbackBudget = openFallbackBudget({ maxRuns: 1, dir: budgetDir, now: clock });
+    const messages: string[] = [];
+    const queue = openJobQueue({ filePath: queuePath(dataDir), now: () => clock });
+    const makeGatekeeper = (fb: typeof fallbackBudget): GatekeeperDeps => ({
+      config,
+      dataDir,
+      sonar: () => sonarClient,
+      github: () => createGitHubClient({ token: "gh" }, github.fetch),
+      githubToken: () => "gh",
+      budget,
+      fallbackBudget: fb,
+      enqueue: (job) => submitJob(queue, job),
+      tirionRunner,
+      sleep: noSleep,
+      now: () => clock,
+      log: (m) => void messages.push(m),
+    });
+
+    // Job 1 has been limited for > 45 min -> uses the 1 allowed fallback run
+    const job1 = fixJob("shop", issues[0]! as never);
+    const steps1 = sonarFixSteps(job1, { now: clock, limitedSince: clock - 50 * 60_000 }, makeGatekeeper(fallbackBudget));
+    const res1 = await runSaga({ taskId: job1.step_id, epochId: "e1", steps: steps1, journal: new FileOmegaDurableTaskJournalStore(journalPath(dataDir)) });
+    expect(res1.receipt.status).toBe("succeeded");
+    expect(fallbackBudget.used()).toBe(1);
+
+    // Simulate worker restart: reopen fallbackBudget from disk
+    fallbackBudget = openFallbackBudget({ maxRuns: 1, dir: budgetDir, now: clock });
+    expect(fallbackBudget.used()).toBe(1);
+    expect(fallbackBudget.hasRoom()).toBe(false);
+
+    // Job 2 is past max wait, but fallback budget (1/1) is spent -> stays on Claude and waits for Claude reset
+    const job2 = fixJob("shop", issues[1]! as never);
+    submitJob(queue, job2);
+    const outcome2 = await processNextJob({
+      queue,
+      journal: new FileOmegaDurableTaskJournalStore(journalPath(dataDir)),
+      handlers: { [SONAR_FIX_TYPE]: (j, c) => sonarFixSteps(j, c, makeGatekeeper(fallbackBudget)) },
+      workerId: "w",
+      now: () => clock,
+      maxLimitWaitMs: config.limits.maxWaitMs,
+      fallbackBudget,
+      timers: noTimers,
+      log: (m) => void messages.push(m),
+    });
+    expect(outcome2).toMatchObject({
+      kind: "limited",
+      until: Date.parse("2026-12-20T08:00:00Z"),
+      why: "fallback budget used up (1/1), waiting for the Claude limit to reset",
+    });
+    expect(modelsUsed).toEqual(["gemini-3.8-flash", "claude-sonnet-5-5"]);
+    expect(messages.some((m) => m.includes("fallback budget used up (1/1), waiting for the Claude limit to reset"))).toBe(true);
   }, 30_000);
 
   it("refuses a job whose payload holds no issue", () => {

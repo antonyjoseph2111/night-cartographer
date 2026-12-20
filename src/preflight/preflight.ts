@@ -2,7 +2,7 @@ import { accessSync, constants, existsSync, mkdtempSync, rmSync, statSync, statf
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { parseFlags } from "../cli/flags.js";
-import { loadNightshiftConfig, type NightshiftConfig, type RepoConfig } from "../config/nightshift.js";
+import { describeModel, loadNightshiftConfig, type NightshiftConfig, type RepoConfig } from "../config/nightshift.js";
 import { gitAuthEnv, runCommand, runTests, type CommandResult, type TestRun } from "../gatekeeper/git.js";
 import { safeId } from "../gatekeeper/sonar-fix.js";
 import { resolveGitBin } from "../git-bin.js";
@@ -540,7 +540,10 @@ export async function runPreflight(args: PreflightArgs, deps: PreflightDeps = {}
         configCheck = {
           name: "config",
           ok: true,
-          detail: `${args.configPath}: ${config.repos.length} repo(s), top_issues=${config.sonarFix.topIssues}, max_tirion_runs=${config.budget.maxTirionRunsPerNight}`,
+          detail:
+            `${args.configPath}: ${config.repos.length} repo(s), top_issues=${config.sonarFix.topIssues}, ` +
+            `max_tirion_runs=${config.budget.maxTirionRunsPerNight}, fallback=${describeModel(config.models.fallback)}, ` +
+            `max_fallback_runs=${config.budget.maxFallbackRunsPerNight}`,
         };
       }
     } catch (error) {

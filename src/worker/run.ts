@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { FileOmegaDurableTaskJournalStore } from "@future-agi/omega-core";
 import { loadNightshiftConfig, repoNamed, type NightshiftConfig } from "../config/nightshift.js";
-import { openTirionBudget } from "../gatekeeper/budget.js";
+import { openFallbackBudget, openTirionBudget, type TirionBudget } from "../gatekeeper/budget.js";
 import { openInFlightTracker } from "../gatekeeper/in-flight.js";
 import { appendRunLog, type RunLogLine } from "../gatekeeper/run-log.js";
 import {
@@ -89,7 +89,8 @@ export async function runWorker(
   const runLog = runLogPath(args.dataDir);
   const at = () => new Date(now()).toISOString();
   const workerId = `worker-${process.pid}`;
-  let budgetRef: ReturnType<typeof openTirionBudget> | undefined;
+  let budgetRef: TirionBudget | undefined;
+  let fallbackBudgetRef: TirionBudget | undefined;
   let ended = false;
   const end = (ok: boolean, error?: unknown) => {
     if (ended || budgetRef === undefined) return;
@@ -101,6 +102,9 @@ export async function runWorker(
       ok,
       budgetUsed: budgetRef.used(),
       budgetMax: budgetRef.max,
+      ...(fallbackBudgetRef === undefined
+        ? {}
+        : { fallbackBudgetUsed: fallbackBudgetRef.used(), fallbackBudgetMax: fallbackBudgetRef.max }),
       ...(error === undefined ? {} : { error: error instanceof Error ? error.message : String(error) }),
     });
   };
@@ -111,7 +115,13 @@ export async function runWorker(
       recovered.push(item.idempotencyKey);
     }
     const budget = openTirionBudget({ maxRuns: config.budget.maxTirionRunsPerNight, dir: join(args.dataDir, "budget"), now: now() });
+    const fallbackBudget = openFallbackBudget({
+      maxRuns: config.budget.maxFallbackRunsPerNight,
+      dir: join(args.dataDir, "budget"),
+      now: now(),
+    });
     budgetRef = budget;
+    fallbackBudgetRef = fallbackBudget;
     appendRunLog(runLog, {
       kind: "worker-start",
       at: at(),
@@ -120,6 +130,8 @@ export async function runWorker(
       recoveredJobs: recovered,
       budgetUsed: budget.used(),
       budgetMax: budget.max,
+      fallbackBudgetUsed: fallbackBudget.used(),
+      fallbackBudgetMax: fallbackBudget.max,
     });
     const submit = (job: Job, label: string) => {
       const { deduped } = submitJob(queue, job);
@@ -151,6 +163,7 @@ export async function runWorker(
       ),
       githubToken: () => env["GITHUB_TOKEN"]?.trim() || undefined,
       budget,
+      fallbackBudget,
       inFlight,
       enqueue: (job) => submitJob(queue, job),
       log,
@@ -165,6 +178,7 @@ export async function runWorker(
         tirionJob(job, context, {
           config,
           stateDir: join(args.dataDir, "tirion"),
+          fallbackBudget,
           log,
           ...(args.tirionBin === undefined ? {} : { bin: args.tirionBin }),
         }),
@@ -187,6 +201,7 @@ export async function runWorker(
             log,
             now,
             maxLimitWaitMs: config.limits.maxWaitMs,
+            fallbackBudget,
             admit: gatekeeperAdmission(budget, inFlight, config, queue),
             onOutcome: (outcome) => {
               if (outcome.kind === "failed" && outcome.jobId.startsWith("sonar-fix:")) {

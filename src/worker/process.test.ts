@@ -198,6 +198,10 @@ describe("limited jobs", () => {
     // past the max wait (already on the fallback): wait for the reset itself
     expect(limitWait(parked, 5_000, 0, 3_000)).toEqual({ until: 10_000, why: "note" });
     expect(limitWait(new StepParked("m", 1), 5, undefined, DEFAULT_MAX_LIMIT_WAIT_MS).until).toBe(5);
+    expect(limitWait(parked, 0, undefined, 3_000, { hasRoom: () => false, used: () => 10, max: 10 })).toEqual({
+      until: 10_000,
+      why: "fallback budget used up (10/10), waiting for the Claude limit to reset",
+    });
   });
 });
 

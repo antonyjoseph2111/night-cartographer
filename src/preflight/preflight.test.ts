@@ -27,9 +27,9 @@ const SAMPLE_CONFIG: NightshiftConfig = {
       fixer: { profile: "claude-plan", model: "claude-sonnet-5-5" },
       mapper: { profile: "claude-plan", model: "claude-haiku-5-5" },
     },
-    fallback: { profile: "google", model: "gemini-4-hydrogen" },
+    fallback: { profile: "google", model: "gemini-3.8-flash" },
   },
-  limits: { maxWaitMs: 1_200_000, defaultWaitMs: 900_000 },
+  limits: { maxWaitMs: 2_700_000, defaultWaitMs: 900_000 },
   repos: [
     {
       name: "shop",
@@ -49,7 +49,7 @@ const SAMPLE_CONFIG: NightshiftConfig = {
     },
   ],
   sonarFix: { topIssues: 25, maxRepairRounds: 2 },
-  budget: { maxTirionRunsPerNight: 80 },
+  budget: { maxTirionRunsPerNight: 80, maxFallbackRunsPerNight: 10 },
 };
 
 const PROVIDERS_JSON = JSON.stringify({
@@ -163,7 +163,7 @@ describe("checkTirionProvidersJson", () => {
     const missingGoogle = JSON.stringify({ data: [{ provider_profile: "claude-plan", configured: true }, { provider_profile: "google", configured: false }] });
     const res = checkTirionProvidersJson(SAMPLE_CONFIG, missingGoogle);
     expect(res.ok).toBe(false);
-    expect(res.detail).toContain("fallback (google/gemini-4-hydrogen)");
+    expect(res.detail).toContain("fallback (google/gemini-3.8-flash)");
     expect(checkTirionProvidersJson(SAMPLE_CONFIG, "not json").ok).toBe(false);
     expect(checkTirionProvidersJson(SAMPLE_CONFIG, "{}").ok).toBe(false);
   });
@@ -214,6 +214,8 @@ describe("runPreflight", () => {
     expect(result.ok).toBe(true);
     expect(result.checks.every((c) => c.ok)).toBe(true);
     expect(result.report).toContain("PREFLIGHT PASS");
+    expect(result.report).toContain("fallback=google/gemini-3.8-flash");
+    expect(result.report).toContain("max_fallback_runs=10");
     expect(result.report).not.toContain("secret-sonar-token");
     expect(result.report).not.toContain("secret-gh-token");
   });

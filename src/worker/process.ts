@@ -32,7 +32,13 @@ export interface Hold {
 export type AdmitJob = (job: Job, now: number) => Hold | undefined;
 
 /** Default for how long a job may stay limited before its handler switches to a fallback. */
-export const DEFAULT_MAX_LIMIT_WAIT_MS = 20 * 60_000;
+export const DEFAULT_MAX_LIMIT_WAIT_MS = 45 * 60_000;
+
+export interface FallbackBudgetView {
+  hasRoom(): boolean;
+  used(): number;
+  max: number;
+}
 
 export interface ProcessDeps {
   readonly queue: WorkQueue;
@@ -46,6 +52,8 @@ export interface ProcessDeps {
   readonly now?: () => number;
   /** A limited job never waits past `limitedSince + maxLimitWaitMs`, so its fallback starts on time. */
   readonly maxLimitWaitMs?: number;
+  /** When exhausted, limited jobs stop falling back and wait for the primary limit to reset. */
+  readonly fallbackBudget?: FallbackBudgetView;
   /** Checked after leasing a job and before its saga runs. */
   readonly admit?: AdmitJob;
   /** Called with every outcome but `idle` (the run log records them). */
@@ -99,11 +107,24 @@ export interface LimitWait {
 }
 
 /**
- * When a parked job runs again: at the step's resume time, but no later than the end of its max limit
- * wait (counted from its first limit) while that end is still ahead.
+ * When a parked job runs again: at the step's resume time, capped at the end of its max limit
+ * wait (counted from its first limit) while that end is still ahead — unless the fallback budget
+ * is exhausted, in which case it waits for the primary limit to reset with no max wait.
  */
-export function limitWait(parked: StepParked, now: number, since: number | undefined, maxWaitMs: number): LimitWait {
+export function limitWait(
+  parked: StepParked,
+  now: number,
+  since: number | undefined,
+  maxWaitMs: number,
+  fallbackBudget?: FallbackBudgetView,
+): LimitWait {
   const { resumeAt, resumeNote } = parked;
+  if (fallbackBudget !== undefined && !fallbackBudget.hasRoom()) {
+    return {
+      until: Math.max(now, resumeAt),
+      why: `fallback budget used up (${fallbackBudget.used()}/${fallbackBudget.max}), waiting for the Claude limit to reset`,
+    };
+  }
   const deadline = (since ?? now) + maxWaitMs;
   if (deadline > now && resumeAt > deadline) return { until: deadline, why: "max limit wait ends then; runs on the fallback model" };
   return { until: Math.max(now, resumeAt), why: resumeNote };
@@ -161,7 +182,10 @@ export async function processNextJob(deps: ProcessDeps): Promise<ProcessOutcome>
     }
     if (!parked.countsAsLimit) return hold({ reason: parked.message, until: parked.resumeAt });
     const at = now();
-    const wait = limitWait(parked, at, since, deps.maxLimitWaitMs ?? DEFAULT_MAX_LIMIT_WAIT_MS);
+    const wait = limitWait(parked, at, since, deps.maxLimitWaitMs ?? DEFAULT_MAX_LIMIT_WAIT_MS, deps.fallbackBudget);
+    if (deps.fallbackBudget !== undefined && !deps.fallbackBudget.hasRoom()) {
+      deps.log?.(`job ${jobId}: ${wait.why}`);
+    }
     try {
       deps.queue.defer(lease.leaseId, `${LIMITED_REASON_PREFIX}${parked.message}`, { retryInMs: wait.until - at, now: at });
     } catch (settleError) {

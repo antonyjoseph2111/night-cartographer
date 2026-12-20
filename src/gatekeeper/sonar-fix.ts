@@ -4,6 +4,7 @@ import type { WorkQueue } from "@future-agi/omega-core";
 import type { JsonObject, JsonValue } from "@future-agi/omega-core";
 import {
   describeModel,
+  modelFor,
   repoNamed,
   selectPackageTests,
   testPromptCommandForIssue,
@@ -78,6 +79,7 @@ export interface GatekeeperDeps {
   /** For git over HTTPS to github.com; never logged, passed to git in its environment. */
   readonly githubToken: () => string | undefined;
   readonly budget: TirionBudget;
+  readonly fallbackBudget?: TirionBudget;
   readonly inFlight?: InFlightPrTracker;
   readonly enqueue: (job: Job) => { readonly deduped: boolean };
   readonly tirionBin?: string;
@@ -223,7 +225,7 @@ export function sonarFixSteps(job: Job, context: JobContext, deps: GatekeeperDep
     compensate: () => undefined,
   };
 
-  const stateFile = (key: string, kind: "base" | "budget") => join(stateDir, `${safeId(key)}.${kind}`);
+  const stateFile = (key: string, kind: "base" | "budget" | "fallback-budget") => join(stateDir, `${safeId(key)}.${kind}`);
 
   const fixStep = (round: number): SagaStep => ({
     stepId: `fix-${round}`,
@@ -247,7 +249,25 @@ export function sonarFixSteps(job: Job, context: JobContext, deps: GatekeeperDep
         }
         writeFileSync(budgetFile, "");
       }
-      const { choice, fallback } = selectModel(config, "fixer", context);
+      const selection = selectModel(config, "fixer", context, deps.fallbackBudget);
+      let choice = selection.choice;
+      let fallback = selection.fallback;
+      let fallbackExhausted = selection.fallbackExhausted === true;
+      const fallbackBudgetFile = stateFile(idempotencyKey, "fallback-budget");
+      if (fallback && deps.fallbackBudget !== undefined && !existsSync(fallbackBudgetFile)) {
+        if (await deps.fallbackBudget.take(`${job.step_id} ${stepId}`)) {
+          writeFileSync(fallbackBudgetFile, "");
+        } else {
+          choice = modelFor(config, "fixer");
+          fallback = false;
+          fallbackExhausted = true;
+        }
+      }
+      if (fallbackExhausted && deps.fallbackBudget !== undefined) {
+        log(
+          `job ${job.step_id} ${stepId}: fallback budget used up (${deps.fallbackBudget.used()}/${deps.fallbackBudget.max}), waiting for the Claude limit to reset`,
+        );
+      }
       if (fallback) log(`job ${job.step_id} ${stepId}: limited too long, running on fallback model ${describeModel(choice)}`);
       const previous = round === 0 ? undefined : roundVerdict(priorResults, round - 1, promptTestCommand);
       const prompt =
@@ -279,6 +299,7 @@ export function sonarFixSteps(job: Job, context: JobContext, deps: GatekeeperDep
       // The base file stays: if this result is lost to a crash, compensation still resets to it. The
       // budget marker goes: a re-run then runs Tirion again, and that real run is counted.
       rmSync(budgetFile, { force: true });
+      rmSync(fallbackBudgetFile, { force: true });
       return {
         ...result,
         round,

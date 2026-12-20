@@ -8,12 +8,12 @@ models:
   verifier: { profile: claude-plan, model: claude-haiku-5-5 }
   reporter: { profile: claude-plan, model: claude-haiku-5-5 }
   # Used for a job that has waited on a usage limit longer than limits.max_wait_minutes.
-  fallback: { profile: google, model: gemini-4-hydrogen }
+  fallback: { profile: google, model: gemini-3.8-flash }
 
 # A job that hits a usage or rate limit goes back to the queue instead of failing.
 limits:
   # Wait at most this long for the limit to reset, then run on models.fallback.
-  max_wait_minutes: 20
+  max_wait_minutes: 45
   # How long to wait when Tirion does not say when the limit resets.
   default_wait_minutes: 15
 
@@ -68,3 +68,4 @@ sonar_fix:
 # Spend budget: Tirion runs (fixes and repairs) allowed per night. Once reached, no new fix job starts.
 budget:
   max_tirion_runs_per_night: 80
+  max_fallback_runs_per_night: 10

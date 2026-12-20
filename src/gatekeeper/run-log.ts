@@ -42,6 +42,8 @@ export type WorkerLogEvent =
       readonly recoveredJobs: readonly string[];
       readonly budgetUsed: number;
       readonly budgetMax: number;
+      readonly fallbackBudgetUsed?: number;
+      readonly fallbackBudgetMax?: number;
     }
   | {
       readonly kind: "worker-end";
@@ -50,6 +52,8 @@ export type WorkerLogEvent =
       readonly ok: boolean;
       readonly budgetUsed: number;
       readonly budgetMax: number;
+      readonly fallbackBudgetUsed?: number;
+      readonly fallbackBudgetMax?: number;
       readonly error?: string;
     }
   | {

@@ -72,6 +72,8 @@ export interface SonarFixConfig {
 export interface BudgetConfig {
   /** Tirion runs (fixes and repairs) allowed per night; past it no new fix job starts. */
   readonly maxTirionRunsPerNight: number;
+  /** Tirion runs on the fallback model allowed per night; past it limited jobs wait for reset. */
+  readonly maxFallbackRunsPerNight: number;
 }
 
 export interface NightshiftConfig {
@@ -97,12 +99,12 @@ export const DEFAULT_CONFIG: NightshiftConfig = {
       verifier: { profile: "claude-plan", model: "claude-haiku-5-5" },
       reporter: { profile: "claude-plan", model: "claude-haiku-5-5" },
     },
-    fallback: { profile: "google", model: "gemini-4-hydrogen" },
+    fallback: { profile: "google", model: "gemini-3.8-flash" },
   },
-  limits: { maxWaitMs: 20 * MINUTE_MS, defaultWaitMs: 15 * MINUTE_MS },
+  limits: { maxWaitMs: 45 * MINUTE_MS, defaultWaitMs: 15 * MINUTE_MS },
   repos: [],
   sonarFix: { topIssues: 25, maxRepairRounds: 2 },
-  budget: { maxTirionRunsPerNight: 80 },
+  budget: { maxTirionRunsPerNight: 80, maxFallbackRunsPerNight: 10 },
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -332,6 +334,12 @@ export function parseNightshiftConfig(doc: unknown): NightshiftConfig {
         budget["max_tirion_runs_per_night"],
         "budget.max_tirion_runs_per_night",
         DEFAULT_CONFIG.budget.maxTirionRunsPerNight,
+        0,
+      ),
+      maxFallbackRunsPerNight: count(
+        budget["max_fallback_runs_per_night"],
+        "budget.max_fallback_runs_per_night",
+        DEFAULT_CONFIG.budget.maxFallbackRunsPerNight,
         0,
       ),
     },

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { tempDir } from "../test-helpers.js";
-import { nextNightStart, nightKey, openTirionBudget, recordedRuns } from "./budget.js";
+import { nextNightStart, nightKey, openFallbackBudget, openTirionBudget, recordedRuns } from "./budget.js";
 import { join } from "node:path";
 
 const at = (iso: string) => Date.parse(iso);
@@ -41,5 +41,21 @@ describe("openTirionBudget", () => {
     const budget = openTirionBudget({ maxRuns: 0, dir: tempDir(), now });
     expect(budget.hasRoom()).toBe(false);
     expect(await budget.take("a")).toBe(false);
+  });
+
+  it("openFallbackBudget persists fallback runs separately and survives a restart", async () => {
+    const dir = tempDir();
+    const primary = openTirionBudget({ maxRuns: 10, dir, now });
+    const fb = openFallbackBudget({ maxRuns: 2, dir, now });
+    expect(await primary.take("p1")).toBe(true);
+    expect(await fb.take("fb1")).toBe(true);
+    expect(fb.used()).toBe(1);
+    expect(primary.used()).toBe(1);
+
+    const restarted = openFallbackBudget({ maxRuns: 2, dir, now });
+    expect(restarted.used()).toBe(1);
+    expect(await restarted.take("fb2")).toBe(true);
+    expect(restarted.hasRoom()).toBe(false);
+    expect(await restarted.take("fb3")).toBe(false);
   });
 });

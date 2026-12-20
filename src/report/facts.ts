@@ -56,6 +56,8 @@ export interface LimitWait {
   readonly until: number | undefined;
   /** When the job's next step started, if it ever did. */
   readonly resumedAt: number | undefined;
+  /** Set when the fallback budget was exhausted and the job waited for the primary reset instead. */
+  readonly note?: string;
 }
 
 export interface Fallback {
@@ -100,6 +102,7 @@ export interface NightFacts {
   readonly fallbacks: readonly Fallback[];
   readonly holds: readonly Hold[];
   readonly budget: { readonly used: number; readonly max: number } | undefined;
+  readonly fallbackBudget?: { readonly used: number; readonly max: number };
   readonly models: readonly string[];
   readonly durableRuns: readonly { readonly runId: string; readonly status: string }[];
   readonly otherJobs: readonly OtherJob[];
@@ -245,11 +248,21 @@ function limitFacts(lines: readonly RunLogLine[]): { limits: LimitWait[]; fallba
       if (!firstLimit.has(line.jobId)) firstLimit.set(line.jobId, at);
       const current = open.get(line.jobId);
       const until = line.until === undefined ? undefined : time(line.until);
+      const note = line.why?.includes("fallback budget") ? line.why : current?.note;
       open.set(
         line.jobId,
         current === undefined
-          ? { jobId: line.jobId, at, times: 1, model: lastModel.get(line.jobId), reason: line.reason ?? "", until, resumedAt: undefined }
-          : { ...current, times: current.times + 1, until },
+          ? {
+              jobId: line.jobId,
+              at,
+              times: 1,
+              model: lastModel.get(line.jobId),
+              reason: line.reason ?? "",
+              until,
+              resumedAt: undefined,
+              ...(note === undefined ? {} : { note }),
+            }
+          : { ...current, times: current.times + 1, until, ...(note === undefined ? {} : { note }) },
       );
     } else {
       close(line.jobId, undefined);
@@ -300,6 +313,12 @@ export function nightFacts(all: readonly RunLogLine[], options: { night?: string
       budgetLine !== undefined && (budgetLine.kind === "worker-start" || budgetLine.kind === "worker-end")
         ? { used: budgetLine.budgetUsed, max: budgetLine.budgetMax }
         : undefined,
+    ...(budgetLine !== undefined &&
+    (budgetLine.kind === "worker-start" || budgetLine.kind === "worker-end") &&
+    budgetLine.fallbackBudgetUsed !== undefined &&
+    budgetLine.fallbackBudgetMax !== undefined
+      ? { fallbackBudget: { used: budgetLine.fallbackBudgetUsed, max: budgetLine.fallbackBudgetMax } }
+      : {}),
     models: [...new Set(steps.map((s) => s.model).filter((m): m is string => m !== null))],
     durableRuns: [...runs].map(([runId, status]) => ({ runId, status })),
     otherJobs: jobIds
