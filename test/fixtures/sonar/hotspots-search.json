@@ -1,0 +1,17 @@
+{
+  "paging": { "pageIndex": 1, "pageSize": 500, "total": 1 },
+  "hotspots": [
+    {
+      "key": "AY-hot-1",
+      "component": "acme_shop:src/auth.ts",
+      "project": "acme_shop",
+      "securityCategory": "weak-cryptography",
+      "vulnerabilityProbability": "MEDIUM",
+      "status": "TO_REVIEW",
+      "line": 30,
+      "message": "Make sure that using this pseudorandom number generator is safe here.",
+      "ruleKey": "typescript:S2245"
+    }
+  ],
+  "components": [{ "key": "acme_shop:src/auth.ts", "path": "src/auth.ts" }]
+}

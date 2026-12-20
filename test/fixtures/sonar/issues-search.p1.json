@@ -1,0 +1,35 @@
+{
+  "total": 3,
+  "p": 1,
+  "ps": 2,
+  "paging": { "pageIndex": 1, "pageSize": 2, "total": 3 },
+  "issues": [
+    {
+      "key": "AY-smell-1",
+      "rule": "typescript:S3776",
+      "severity": "CRITICAL",
+      "component": "acme_shop:src/cart.ts",
+      "project": "acme_shop",
+      "line": 40,
+      "textRange": { "startLine": 40, "endLine": 40, "startOffset": 9, "endOffset": 17 },
+      "status": "OPEN",
+      "message": "Refactor this function to reduce its Cognitive Complexity from 38 to the 15 allowed.",
+      "type": "CODE_SMELL",
+      "cleanCodeAttribute": "FOCUSED",
+      "impacts": [{ "softwareQuality": "MAINTAINABILITY", "severity": "HIGH" }]
+    },
+    {
+      "key": "AY-bug-1",
+      "rule": "typescript:S2259",
+      "severity": "MAJOR",
+      "component": "acme_shop:src/cart.ts",
+      "project": "acme_shop",
+      "line": 88,
+      "status": "OPEN",
+      "message": "TypeError can be thrown as \"item\" might be null here.",
+      "type": "BUG",
+      "impacts": [{ "softwareQuality": "RELIABILITY", "severity": "MEDIUM" }]
+    }
+  ],
+  "components": [{ "key": "acme_shop:src/cart.ts", "path": "src/cart.ts" }]
+}

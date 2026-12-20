@@ -1,0 +1,9 @@
+{
+  "paging": { "pageIndex": 1, "pageSize": 500, "total": 0 },
+  "baseComponent": {
+    "key": "acme_new",
+    "qualifier": "TRK",
+    "measures": [{ "metric": "ncloc", "value": "10" }]
+  },
+  "components": []
+}

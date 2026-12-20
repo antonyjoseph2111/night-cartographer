@@ -1,0 +1,22 @@
+{
+  "total": 1,
+  "p": 1,
+  "ps": 500,
+  "paging": { "pageIndex": 1, "pageSize": 500, "total": 1 },
+  "issues": [
+    {
+      "key": "AY-pr-bug",
+      "rule": "typescript:S1854",
+      "severity": "MAJOR",
+      "component": "acme_shop:src/cart.ts",
+      "project": "acme_shop",
+      "pullRequest": "7",
+      "line": 101,
+      "status": "OPEN",
+      "message": "Remove this useless assignment to variable \"total\".",
+      "type": "CODE_SMELL",
+      "impacts": [{ "softwareQuality": "MAINTAINABILITY", "severity": "MEDIUM" }]
+    }
+  ],
+  "components": []
+}
