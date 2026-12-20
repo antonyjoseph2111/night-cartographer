@@ -1,6 +1,6 @@
 import { describe, expect, it, vi, afterEach } from "vitest";
 import { fakeFetch, type FakeRoute } from "../../test/fixtures/sonar/fake-fetch.js";
-import { SEARCH_RESULT_CAP, createSonarClient, fetchAllPages, gateOutcome, isPending, nextDelay, prAnalysisFresh, sonarClientFromEnv, DEFAULT_POLL } from "./client.js";
+import { DEFAULT_POLL, DEFAULT_PR_GATE_TIMEOUT_MS, SEARCH_RESULT_CAP, createSonarClient, fetchAllPages, gateOutcome, isPending, nextDelay, prAnalysisFresh, sonarClientFromEnv } from "./client.js";
 import { SonarApiError, createSonarHttp } from "./http.js";
 import { COMMON_METRICS, LEGACY_METRICS, MQR_METRICS } from "./parse.js";
 import * as barrel from "./index.js";
@@ -192,6 +192,16 @@ describe("prGate", () => {
   it("fails on an error that polling cannot fix", async () => {
     const { client } = setup([{ path: "api/qualitygates/project_status", fixture: "unauthorized.401" }]);
     await expect(client.prGate("acme_shop", 7)).rejects.toThrow("answered 401: Insufficient privileges");
+  });
+
+  it("defaults PR gate wait timeout to 30 minutes and checkPrGate reports PENDING non-blockingly", async () => {
+    expect(DEFAULT_PR_GATE_TIMEOUT_MS).toBe(30 * 60_000);
+    expect(DEFAULT_POLL.timeoutMs).toBe(30 * 60_000);
+    const { client, sleeps } = setup(gateRoutes(["qualitygate-pr-not-found.404", "qualitygate-pr-none", "qualitygate-pr-ok"]));
+    expect(await client.checkPrGate("acme_shop", 7)).toEqual({ status: "PENDING", conditions: [], newIssues: [] });
+    expect(await client.checkPrGate("acme_shop", 7)).toEqual({ status: "PENDING", conditions: [], newIssues: [] });
+    expect(await client.checkPrGate("acme_shop", 7)).toMatchObject({ status: "OK" });
+    expect(sleeps).toEqual([]);
   });
 
   it("never logs the token", async () => {

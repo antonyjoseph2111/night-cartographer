@@ -1,10 +1,22 @@
-import { chmodSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeFork } from "../../test/fixtures/gatekeeper/fakes.js";
 import { resetGitBinCache } from "../git-bin.js";
 import { isAlive, tempDir, waitFor } from "../test-helpers.js";
-import { ensureClone, ensureWorktree, git, gitAuthEnv, runCommand, runTests } from "./git.js";
+import {
+  changedFilesBetween,
+  currentBranch,
+  ensureBaseCheckout,
+  ensureClone,
+  ensureWorktree,
+  ensureWorktreeInstalled,
+  git,
+  gitAuthEnv,
+  runCommand,
+  runTestCommands,
+  runTests,
+} from "./git.js";
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -46,6 +58,55 @@ describe("worktrees", () => {
     resetGitBinCache();
     await expect(git(clone, ["status"], { remoteUrl: fork, timeoutMs: 50 })).rejects.toThrow(/git status failed \(exit 137\)/);
   });
+
+  it("prepares a base checkout, reuses yarn cache in worktrees, and re-installs only when yarn.lock changes", async () => {
+    const fork = makeFork();
+    const seed = join(tempDir(), "seed");
+    await git(tempDir(), ["clone", "--quiet", fork, seed]);
+    writeFileSync(join(seed, "yarn.lock"), "lock-v1\n");
+    await git(seed, ["add", "yarn.lock"]);
+    await git(seed, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "add lockfile"]);
+    await git(seed, ["push", "--quiet", "origin", "main"]);
+
+    const base = join(tempDir(), "base");
+    const installLog = join(tempDir(), "install.log");
+    const installCmd = `echo "cache=$YARN_CACHE_FOLDER net=$YARN_ENABLE_NETWORK dir=$(pwd)" >> ${installLog} && mkdir -p node_modules`;
+
+    expect(await ensureBaseCheckout(base, "main", { remoteUrl: fork }, { command: installCmd, timeoutMs: 10_000 })).toEqual({
+      installed: true,
+    });
+    expect(await currentBranch(base)).toBe("main");
+    mkdirSync(join(base, ".yarn", "cache"), { recursive: true });
+
+    // Second run with unchanged yarn.lock skips install
+    expect(await ensureBaseCheckout(base, "main", { remoteUrl: fork }, { command: installCmd, timeoutMs: 10_000 })).toEqual({
+      installed: false,
+    });
+
+    // Worktree reuses base .yarn/cache offline
+    const wt = join(tempDir(), "wt-fast");
+    await ensureWorktree(base, wt, "nightshift/fast", "main");
+    expect(await ensureWorktreeInstalled(base, wt, { command: installCmd, timeoutMs: 10_000 })).toEqual({ installed: true });
+    // Second check in worktree with unchanged yarn.lock skips install
+    expect(await ensureWorktreeInstalled(base, wt, { command: installCmd, timeoutMs: 10_000 })).toEqual({ installed: false });
+
+    // Changing yarn.lock in worktree triggers a re-install
+    writeFileSync(join(wt, "yarn.lock"), "lock-v2\n");
+    expect(await ensureWorktreeInstalled(base, wt, { command: installCmd, timeoutMs: 10_000 })).toEqual({ installed: true });
+
+    const lines = readFileSync(installLog, "utf8").trim().split("\n");
+    expect(lines).toHaveLength(3);
+    expect(lines[1]).toContain(`cache=${join(base, ".yarn", "cache")} net=0 dir=${wt}`);
+    expect(lines[2]).toContain(`cache=${join(base, ".yarn", "cache")} net= dir=${wt}`);
+    expect(existsSync(join(wt, "node_modules"))).toBe(true);
+
+    // changedFilesBetween detects changed files vs origin/main
+    mkdirSync(join(wt, "packages", "loot-core", "src"), { recursive: true });
+    writeFileSync(join(wt, "packages", "loot-core", "src", "x.ts"), "export const x = 1;\n");
+    await git(wt, ["add", "-A"]);
+    await git(wt, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "touch loot-core"]);
+    expect(await changedFilesBetween(wt, "origin/main")).toEqual(["packages/loot-core/src/x.ts", "yarn.lock"]);
+  });
 });
 
 describe("commands", () => {
@@ -58,5 +119,18 @@ describe("commands", () => {
     await waitFor(() => !isAlive(child));
     await expect(runCommand("/no/such/program", [])).rejects.toThrow();
     expect(await runTests(tempDir(), "echo ok", 5000)).toMatchObject({ passed: true, exitCode: 0, outputTail: "ok\n" });
+    expect(
+      await runTestCommands(tempDir(), [
+        { command: "echo step1", timeoutMs: 5000 },
+        { command: "echo step2", timeoutMs: 5000 },
+      ]),
+    ).toMatchObject({ passed: true, exitCode: 0 });
+    expect(
+      await runTestCommands(tempDir(), [
+        { command: "echo ok", timeoutMs: 5000 },
+        { command: "echo bad >&2; exit 4", timeoutMs: 5000 },
+        { command: "echo skipped", timeoutMs: 5000 },
+      ]),
+    ).toMatchObject({ passed: false, exitCode: 4, failedCommand: "echo bad >&2; exit 4" });
   });
 });

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FileOmegaDurableTaskJournalStore, type WorkQueue } from "@future-agi/omega-core";
@@ -7,12 +7,15 @@ import { parseNightshiftConfig } from "../config/nightshift.js";
 import { createGitHubClient } from "../github/client.js";
 import { openJobQueue, recoverStaleWork, submitJob } from "../jobs/queue.js";
 import { journalPath, queuePath } from "../paths.js";
+import { generateReport } from "../report/generate.js";
 import { runSaga, type SagaStep } from "../saga/saga.js";
 import { createSonarClient } from "../sonar/client.js";
 import { createSonarHttp } from "../sonar/http.js";
 import { FAKE_TIRION, noSleep, tempDir, waitFor } from "../test-helpers.js";
+import type { TirionRunner } from "../tirion/runner.js";
 import { drainQueue, processNextJob, type JobHandler, type ProcessDeps, type ProcessOutcome } from "../worker/process.js";
-import { nextNightStart, openTirionBudget } from "./budget.js";
+import { nextNightStart, openFallbackBudget, openTirionBudget } from "./budget.js";
+import { openInFlightTracker } from "./in-flight.js";
 import type { RunLogEvent } from "./run-log.js";
 import {
   REJECTED_MARKER,
@@ -20,6 +23,7 @@ import {
   SONAR_SWEEP_TYPE,
   budgetAdmission,
   fixJob,
+  gatekeeperAdmission,
   runLogPath,
   sonarFixSteps,
   sonarSweepSteps,
@@ -289,8 +293,108 @@ describe("fixer model", () => {
     const steps = (deps.handlers[SONAR_FIX_TYPE] as JobHandler)(job, { now: Date.now(), limitedSince: Date.now() - 3 * 3_600_000 });
     const { receipt } = await runSaga({ taskId: "t", epochId: "e", steps, journal: deps.journal });
     expect(receipt.status).toBe("succeeded");
-    expect(s.tirionRuns()[0]).toContain("--build-provider-profile google --build-base-model gemini-flash-latest");
-    expect(s.messages).toContain(`job ${FIX_ID} fix-0: limited too long, running on fallback model google/gemini-flash-latest`);
+    expect(s.tirionRuns()[0]).toContain("--build-provider-profile google --build-base-model gemini-3.8-flash");
+    expect(s.messages).toContain(`job ${FIX_ID} fix-0: limited too long, running on fallback model google/gemini-3.8-flash`);
+  }, 30_000);
+
+  it("enforces max_fallback_runs_per_night across restarts and waits for Claude reset when exhausted", async () => {
+    const dataDir = tempDir();
+    const fork = makeFork();
+    const budgetDir = join(dataDir, "budget");
+    const clock = Date.parse("2026-12-20T01:00:00Z");
+    const config = parseNightshiftConfig({
+      repos: [{ name: "shop", fork: "acme/shop", sonarProjectKey: PROJECT, testCommand: "true", defaultBranch: "main", cloneUrl: fork }],
+      sonar_fix: { top_issues: 5, max_repair_rounds: 0 },
+      budget: { max_tirion_runs_per_night: 10, max_fallback_runs_per_night: 1 },
+    });
+    const github = fakeGitHub("acme/shop");
+    const issues = [rawIssue("AY-1", PROJECT, "BUG", "MAJOR", 1), rawIssue("AY-2", PROJECT, "BUG", "MAJOR", 2)];
+    const sonar = fakeSonar({ projectKey: PROJECT, issues, gates: ["OK"], fork, branchOf: (n) => github.prs.find((p) => p.number === n)?.head });
+    const sonarClient = createSonarClient({
+      http: createSonarHttp({ baseUrl: "https://sonarcloud.io", token: "sq", organization: "acme" }, sonar.fetch),
+      organization: "acme",
+      sleep: noSleep,
+    });
+    const modelsUsed: string[] = [];
+    const tirionRunner: TirionRunner = async (inv) => {
+      const mIdx = inv.args.indexOf("--build-base-model");
+      const model = mIdx >= 0 ? (inv.args[mIdx + 1] ?? "") : "";
+      modelsUsed.push(model);
+      if (model === "claude-sonnet-5-5") {
+        return {
+          exitCode: 1,
+          signal: null,
+          stderr: "429",
+          stdout: JSON.stringify({
+            schema_version: 1,
+            exit_code: 1,
+            exit_classification: "failure",
+            error: "usage limit; resets at 2026-12-20T08:00:00Z",
+          }),
+        };
+      }
+      const cdIdx = inv.args.indexOf("--cd");
+      writeFileSync(join(cdIdx >= 0 ? (inv.args[cdIdx + 1] ?? "") : "", "README.md"), `fixed by ${model}\n`);
+      return {
+        exitCode: 0,
+        signal: null,
+        stderr: "",
+        stdout: JSON.stringify({ schema_version: 1, exit_code: 0, exit_classification: "success", session_id: "sf", final_text: "ok" }),
+      };
+    };
+
+    const budget = openTirionBudget({ maxRuns: 10, dir: budgetDir, now: clock });
+    let fallbackBudget = openFallbackBudget({ maxRuns: 1, dir: budgetDir, now: clock });
+    const messages: string[] = [];
+    const queue = openJobQueue({ filePath: queuePath(dataDir), now: () => clock });
+    const makeGatekeeper = (fb: typeof fallbackBudget): GatekeeperDeps => ({
+      config,
+      dataDir,
+      sonar: () => sonarClient,
+      github: () => createGitHubClient({ token: "gh" }, github.fetch),
+      githubToken: () => "gh",
+      budget,
+      fallbackBudget: fb,
+      enqueue: (job) => submitJob(queue, job),
+      tirionRunner,
+      sleep: noSleep,
+      now: () => clock,
+      log: (m) => void messages.push(m),
+    });
+
+    // Job 1 has been limited for > 45 min -> uses the 1 allowed fallback run
+    const job1 = fixJob("shop", issues[0]! as never);
+    const steps1 = sonarFixSteps(job1, { now: clock, limitedSince: clock - 50 * 60_000 }, makeGatekeeper(fallbackBudget));
+    const res1 = await runSaga({ taskId: job1.step_id, epochId: "e1", steps: steps1, journal: new FileOmegaDurableTaskJournalStore(journalPath(dataDir)) });
+    expect(res1.receipt.status).toBe("succeeded");
+    expect(fallbackBudget.used()).toBe(1);
+
+    // Simulate worker restart: reopen fallbackBudget from disk
+    fallbackBudget = openFallbackBudget({ maxRuns: 1, dir: budgetDir, now: clock });
+    expect(fallbackBudget.used()).toBe(1);
+    expect(fallbackBudget.hasRoom()).toBe(false);
+
+    // Job 2 is past max wait, but fallback budget (1/1) is spent -> stays on Claude and waits for Claude reset
+    const job2 = fixJob("shop", issues[1]! as never);
+    submitJob(queue, job2);
+    const outcome2 = await processNextJob({
+      queue,
+      journal: new FileOmegaDurableTaskJournalStore(journalPath(dataDir)),
+      handlers: { [SONAR_FIX_TYPE]: (j, c) => sonarFixSteps(j, c, makeGatekeeper(fallbackBudget)) },
+      workerId: "w",
+      now: () => clock,
+      maxLimitWaitMs: config.limits.maxWaitMs,
+      fallbackBudget,
+      timers: noTimers,
+      log: (m) => void messages.push(m),
+    });
+    expect(outcome2).toMatchObject({
+      kind: "limited",
+      until: Date.parse("2026-12-20T08:00:00Z"),
+      why: "fallback budget used up (1/1), waiting for the Claude limit to reset",
+    });
+    expect(modelsUsed).toEqual(["gemini-3.8-flash", "claude-sonnet-5-5"]);
+    expect(messages.some((m) => m.includes("fallback budget used up (1/1), waiting for the Claude limit to reset"))).toBe(true);
   }, 30_000);
 
   it("refuses a job whose payload holds no issue", () => {
@@ -313,5 +417,334 @@ describe("fixJob and sweepJob", () => {
     const s = setup({ gates: ["OK"] });
     await s.drain();
     expect(readdirSync(join(s.dataDir, "worktrees"))).toEqual(["sonar-fix_shop_AY-bug-1"]);
+  }, 30_000);
+});
+
+describe("monorepo gatekeeper features", () => {
+  it("runs only the tests and typecheck for packages touched by the diff, or default when none match", async () => {
+    const dataDir = tempDir();
+    const fork = makeFork();
+    const ranLog = join(dataDir, "ran-commands.log");
+    const logCmd = (label: string) => `echo "${label}" >> ${ranLog}`;
+    const config = parseNightshiftConfig({
+      repos: [
+        {
+          name: "actual",
+          owner: "antonyjoseph2111",
+          repo: "actual",
+          base: "master",
+          defaultBranch: "master",
+          sonarProjectKey: "antonyjoseph2111_actual",
+          cloneUrl: fork,
+          testCommand: logCmd("default"),
+          packages: {
+            "packages/loot-core": {
+              commands: [logCmd("core:node"), logCmd("core:web")],
+              typecheck: logCmd("core:typecheck"),
+            },
+            "packages/desktop-client": {
+              commands: [logCmd("web:test")],
+              typecheck: logCmd("web:typecheck"),
+            },
+          },
+        },
+      ],
+      sonar_fix: { top_issues: 5, max_repair_rounds: 0 },
+      budget: { max_tirion_runs_per_night: 10 },
+    });
+    // Ensure fork has master branch
+    const { git: runGit } = await import("./git.js");
+    await runGit(fork, ["branch", "-m", "main", "master"]);
+
+    const github = fakeGitHub("antonyjoseph2111/actual");
+    const issues = [
+      { ...rawIssue("K-core", "antonyjoseph2111_actual", "BUG", "MAJOR", 1), component: "antonyjoseph2111_actual:packages/loot-core/src/a.ts" },
+      { ...rawIssue("K-root", "antonyjoseph2111_actual", "CODE_SMELL", "MINOR", 1), component: "antonyjoseph2111_actual:README.md" },
+    ];
+    const sonar = fakeSonar({
+      projectKey: "antonyjoseph2111_actual",
+      issues,
+      gates: ["OK"],
+      fork,
+      branchOf: (n) => github.prs.find((p) => p.number === n)?.head,
+    });
+    const sonarClient = createSonarClient({
+      http: createSonarHttp({ baseUrl: "https://sonarcloud.io", token: "sq", organization: "antonyjoseph2111" }, sonar.fetch),
+      organization: "antonyjoseph2111",
+      sleep: noSleep,
+    });
+    const argValue = (args: readonly string[], flag: string): string => {
+      const idx = args.indexOf(flag);
+      return idx >= 0 ? (args[idx + 1] ?? "") : "";
+    };
+    const tirionRunner: TirionRunner = async (inv) => {
+      const worktreeDir = argValue(inv.args, "--cd");
+      const promptPath = argValue(inv.args, "--prompt").replace(/^@/, "");
+      const promptText = existsSync(promptPath) ? readFileSync(promptPath, "utf8") : "";
+      const target = promptText.includes("packages/loot-core/src/a.ts")
+        ? join(worktreeDir, "packages/loot-core/src/a.ts")
+        : join(worktreeDir, "README.md");
+      mkdirSync(join(target, ".."), { recursive: true });
+      writeFileSync(target, "// fixed\n");
+      return {
+        exitCode: 0,
+        signal: null,
+        stderr: "",
+        stdout: JSON.stringify({ schema_version: 1, exit_code: 0, exit_classification: "success", session_id: "sess_1", final_text: "fixed" }),
+      };
+    };
+    const queue = openJobQueue({ filePath: queuePath(dataDir) });
+    const budget = openTirionBudget({ maxRuns: 10, dir: join(dataDir, "budget"), now: Date.now() });
+    const inFlight = openInFlightTracker(join(dataDir, "gate", "in-flight.json"));
+    const gatekeeper: GatekeeperDeps = {
+      config,
+      dataDir,
+      sonar: () => sonarClient,
+      github: () => createGitHubClient({ token: "gh", allowedTargets: [{ repo: "antonyjoseph2111/actual", base: "master" }] }, github.fetch),
+      githubToken: () => "gh",
+      budget,
+      inFlight,
+      enqueue: (job) => submitJob(queue, job),
+      tirionRunner,
+      sleep: noSleep,
+    };
+    submitJob(queue, sweepJob("actual", "2026-12-20"));
+    const outcomes = await drainQueue(
+      {
+        queue,
+        journal: new FileOmegaDurableTaskJournalStore(journalPath(dataDir)),
+        handlers: {
+          [SONAR_SWEEP_TYPE]: (job) => sonarSweepSteps(job, gatekeeper),
+          [SONAR_FIX_TYPE]: (job, ctx) => sonarFixSteps(job, ctx, gatekeeper),
+        },
+        workerId: "w",
+        timers: noTimers,
+        admit: gatekeeperAdmission(budget, inFlight, config, queue),
+      },
+      { exitWhenIdle: true, pollMs: 0, sleep: noSleep },
+    );
+    expect(outcomes.map((o) => o.kind)).toEqual(["done", "done", "done"]);
+    const commandsRan = readFileSync(ranLog, "utf8").trim().split("\n");
+    expect(commandsRan).toEqual(["core:typecheck", "core:node", "core:web", "default"]);
+    expect(github.prs.every((p) => p.base === "master")).toBe(true);
+  }, 30_000);
+
+  it("keeps working on other jobs while PRs wait for slow CI and enforces the per-repo in-flight cap", async () => {
+    const dataDir = tempDir();
+    const fork = makeFork();
+    let clock = Date.parse("2026-12-20T01:00:00Z");
+    const now = () => clock;
+    const sleep = async (ms: number) => {
+      clock += ms;
+    };
+    const config = parseNightshiftConfig({
+      repos: [
+        {
+          name: "shop",
+          fork: "acme/shop",
+          sonarProjectKey: "acme_shop",
+          testCommand: "true",
+          defaultBranch: "main",
+          cloneUrl: fork,
+          gateTimeoutMinutes: 30,
+          maxInFlightPrs: 2,
+        },
+      ],
+      sonar_fix: { top_issues: 5, max_repair_rounds: 0 },
+      budget: { max_tirion_runs_per_night: 10 },
+    });
+    const github = fakeGitHub("acme/shop");
+    const checksPerPr = new Map<number, number>();
+    const sonarFetch = async (url: string) => {
+      const parsed = new URL(url);
+      const path = parsed.pathname.replace(/^\/+/, "");
+      const pr = Number(parsed.searchParams.get("pullRequest"));
+      const ok = (body: unknown) => ({ status: 200, ok: true, text: async () => JSON.stringify(body) });
+      if (path === "api/measures/component_tree") {
+        return ok({ paging: { total: 0 }, baseComponent: { key: "acme_shop", measures: [{ metric: "bugs", value: "4" }] }, components: [] });
+      }
+      if (path === "api/hotspots/search") return ok({ paging: { total: 0 }, hotspots: [] });
+      if (path === "api/issues/search") {
+        if (!Number.isNaN(pr) && pr > 0) return ok({ paging: { total: 0 }, issues: [] });
+        const issues = [1, 2, 3, 4].map((i) => rawIssue(`AY-${i}`, "acme_shop", "BUG", "MAJOR", i));
+        return ok({ paging: { total: issues.length }, issues });
+      }
+      if (path === "api/project_pull_requests/list") {
+        const pullRequests = github.prs.map((p) => ({
+          key: String(p.number),
+          analysisDate: new Date(clock).toISOString(),
+          commit: { sha: branchSha(fork, p.head) },
+        }));
+        return ok({ pullRequests });
+      }
+      if (path === "api/qualitygates/project_status") {
+        const seen = (checksPerPr.get(pr) ?? 0) + 1;
+        checksPerPr.set(pr, seen);
+        // Pending on the first poll for every PR; OK on the second poll.
+        if (seen < 2) return { status: 404, ok: false, text: async () => '{"errors":[{"msg":"not ready"}]}' };
+        return ok({ projectStatus: { status: "OK", conditions: [{ status: "OK", metricKey: "new_coverage", comparator: "LT", errorThreshold: "80", actualValue: "90.0" }] } });
+      }
+      throw new Error(`unexpected sonar route ${path}`);
+    };
+    const sonarClient = createSonarClient({
+      http: createSonarHttp({ baseUrl: "https://sonarcloud.io", token: "sq", organization: "acme" }, sonarFetch),
+      organization: "acme",
+      sleep,
+      now,
+    });
+    let fixCounter = 0;
+    const tirionRunner: TirionRunner = async (inv) => {
+      fixCounter++;
+      const idx = inv.args.indexOf("--cd");
+      const worktreeDir = idx >= 0 ? (inv.args[idx + 1] ?? "") : "";
+      writeFileSync(join(worktreeDir, "README.md"), `fix ${fixCounter}\n`);
+      return {
+        exitCode: 0,
+        signal: null,
+        stderr: "",
+        stdout: JSON.stringify({ schema_version: 1, exit_code: 0, exit_classification: "success", session_id: `s${fixCounter}`, final_text: "ok" }),
+      };
+    };
+    const queue = openJobQueue({ filePath: queuePath(dataDir), now });
+    const budget = openTirionBudget({ maxRuns: 10, dir: join(dataDir, "budget"), now: clock });
+    const inFlight = openInFlightTracker(join(dataDir, "gate", "in-flight.json"));
+    let maxObservedInFlight = 0;
+    const gatekeeper: GatekeeperDeps = {
+      config,
+      dataDir,
+      sonar: () => sonarClient,
+      github: () => createGitHubClient({ token: "gh" }, github.fetch),
+      githubToken: () => "gh",
+      budget,
+      inFlight,
+      enqueue: (job) => submitJob(queue, job),
+      tirionRunner,
+      gatePoll: { initialDelayMs: 5_000, maxDelayMs: 10_000, factor: 2 },
+      sleep,
+      now,
+    };
+    submitJob(queue, sweepJob("shop", "2026-12-20"));
+    const outcomes = await drainQueue(
+      {
+        queue,
+        journal: new FileOmegaDurableTaskJournalStore(journalPath(dataDir)),
+        handlers: {
+          [SONAR_SWEEP_TYPE]: (job) => sonarSweepSteps(job, gatekeeper),
+          [SONAR_FIX_TYPE]: (job, ctx) => sonarFixSteps(job, ctx, gatekeeper),
+        },
+        workerId: "w",
+        now,
+        timers: noTimers,
+        admit: gatekeeperAdmission(budget, inFlight, config, queue),
+        onOutcome: () => {
+          maxObservedInFlight = Math.max(maxObservedInFlight, inFlight.count("shop", queue));
+        },
+      },
+      { exitWhenIdle: true, pollMs: 0, sleep },
+    );
+
+    expect(maxObservedInFlight).toBe(2);
+    expect(outcomes.filter((o) => o.kind === "done")).toHaveLength(5);
+    expect(outcomes.some((o) => o.kind === "waiting")).toBe(true);
+    expect(outcomes.some((o) => o.kind === "held" && o.reason.includes("in-flight PR cap reached (2/2"))).toBe(true);
+    expect(github.prs).toHaveLength(4);
+    expect(inFlight.count("shop", queue)).toBe(0);
+  }, 30_000);
+
+  it('reports a gate wait timeout honestly as "gate never answered", not as a failure of the fix', async () => {
+    const dataDir = tempDir();
+    const fork = makeFork();
+    let clock = Date.parse("2026-12-20T01:00:00Z");
+    const now = () => clock;
+    const sleep = async (ms: number) => {
+      clock += ms;
+    };
+    const config = parseNightshiftConfig({
+      repos: [
+        {
+          name: "shop",
+          fork: "acme/shop",
+          sonarProjectKey: "acme_shop",
+          testCommand: "true",
+          defaultBranch: "main",
+          cloneUrl: fork,
+          gateTimeoutMinutes: 30,
+        },
+      ],
+      sonar_fix: { top_issues: 1, max_repair_rounds: 0 },
+      budget: { max_tirion_runs_per_night: 5 },
+    });
+    const github = fakeGitHub("acme/shop");
+    const sonarFetch = async (url: string) => {
+      const path = new URL(url).pathname.replace(/^\/+/, "");
+      const ok = (body: unknown) => ({ status: 200, ok: true, text: async () => JSON.stringify(body) });
+      if (path === "api/measures/component_tree") return ok({ paging: { total: 0 }, baseComponent: { key: "acme_shop", measures: [] }, components: [] });
+      if (path === "api/hotspots/search") return ok({ paging: { total: 0 }, hotspots: [] });
+      if (path === "api/issues/search") return ok({ paging: { total: 1 }, issues: [rawIssue("AY-to", "acme_shop", "BUG", "MAJOR", 1)] });
+      if (path === "api/project_pull_requests/list") return ok({ pullRequests: [] });
+      if (path === "api/qualitygates/project_status") return { status: 404, ok: false, text: async () => '{"errors":[{"msg":"not ready"}]}' };
+      throw new Error(`unexpected ${path}`);
+    };
+    const sonarClient = createSonarClient({
+      http: createSonarHttp({ baseUrl: "https://sonarcloud.io", token: "sq", organization: "acme" }, sonarFetch),
+      organization: "acme",
+      sleep,
+      now,
+    });
+    const tirionRunner: TirionRunner = async (inv) => {
+      const idx = inv.args.indexOf("--cd");
+      const worktreeDir = idx >= 0 ? (inv.args[idx + 1] ?? "") : "";
+      writeFileSync(join(worktreeDir, "README.md"), "fixed\n");
+      return {
+        exitCode: 0,
+        signal: null,
+        stderr: "",
+        stdout: JSON.stringify({ schema_version: 1, exit_code: 0, exit_classification: "success", session_id: "s1", final_text: "ok" }),
+      };
+    };
+    const messages: string[] = [];
+    const queue = openJobQueue({ filePath: queuePath(dataDir), now });
+    const budget = openTirionBudget({ maxRuns: 5, dir: join(dataDir, "budget"), now: clock });
+    const inFlight = openInFlightTracker(join(dataDir, "gate", "in-flight.json"));
+    const gatekeeper: GatekeeperDeps = {
+      config,
+      dataDir,
+      sonar: () => sonarClient,
+      github: () => createGitHubClient({ token: "gh" }, github.fetch),
+      githubToken: () => "gh",
+      budget,
+      inFlight,
+      enqueue: (job) => submitJob(queue, job),
+      tirionRunner,
+      gatePoll: { initialDelayMs: 10 * 60_000, maxDelayMs: 10 * 60_000, factor: 1 },
+      sleep,
+      now,
+      log: (m) => void messages.push(m),
+    };
+    submitJob(queue, sweepJob("shop", "2026-12-20"));
+    const outcomes = await drainQueue(
+      {
+        queue,
+        journal: new FileOmegaDurableTaskJournalStore(journalPath(dataDir)),
+        handlers: {
+          [SONAR_SWEEP_TYPE]: (job) => sonarSweepSteps(job, gatekeeper),
+          [SONAR_FIX_TYPE]: (job, ctx) => sonarFixSteps(job, ctx, gatekeeper),
+        },
+        workerId: "w",
+        now,
+        timers: noTimers,
+        admit: gatekeeperAdmission(budget, inFlight, config, queue),
+      },
+      { exitWhenIdle: true, pollMs: 0, sleep },
+    );
+    expect(outcomes.filter((o) => o.kind === "done")).toHaveLength(2);
+    // PR stays open for review rather than being closed as a rejected fix
+    expect(github.prs).toHaveLength(1);
+    expect(github.prs[0]?.state).toBe("open");
+    expect(messages.some((m) => m.includes("gate never answered in time; PR #1 stays open"))).toBe(true);
+
+    const report = await generateReport({ dataDir, timeZone: "UTC", now: clock });
+    expect(report.details).toContain("gate never answered");
+    expect(report.main).not.toContain("_A rough night, honestly.");
   }, 30_000);
 });

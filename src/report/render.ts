@@ -83,10 +83,13 @@ interface Timed {
 function mood(facts: NightFacts): string {
   const tried = facts.fixJobs.filter((j) => j.tried).length;
   const fixed = facts.fixJobs.filter((j) => j.result === "passed").length;
+  const failures = facts.fixJobs.filter(
+    (j) => j.error !== undefined || j.result === "tests failing" || j.result === "rejected by gate",
+  ).length;
   if (facts.lines === 0) return "Quiet one.";
   if (tried === 0) return "A quiet night.";
   if (fixed === tried) return "A clean night.";
-  if (fixed > 0) return "A mixed night.";
+  if (fixed > 0 || failures === 0) return "A mixed night.";
   return "A rough night, honestly.";
 }
 
@@ -144,13 +147,14 @@ function timeline(facts: NightFacts, tz: string): Timed[] {
   }
   for (const wait of facts.limits) {
     const times = wait.times > 1 ? ` (${wait.times} times)` : "";
+    const note = wait.note === undefined ? "" : `${wait.note}; `;
     const after =
       wait.resumedAt !== undefined
         ? `waited ${formatDuration(wait.resumedAt - wait.at)}, then carried on.`
         : wait.until === undefined
           ? "still waiting when the log ends."
           : `still waiting when the log ends (until ${t(wait.until)}).`;
-    items.push({ at: wait.at, text: `${t(wait.at)}: hit the usage limit on ${wait.model ?? "my model"}${times} during ${jobName(facts, wait.jobId)}; ${after}` });
+    items.push({ at: wait.at, text: `${t(wait.at)}: hit the usage limit on ${wait.model ?? "my model"}${times} during ${jobName(facts, wait.jobId)}; ${note}${after}` });
   }
   for (const fallback of facts.fallbacks) {
     const after = fallback.limitedForMs === undefined ? "" : ` after ${formatDuration(fallback.limitedForMs)}`;
@@ -189,7 +193,7 @@ function wrongItems(facts: NightFacts, tz: string): string[] {
       items.push(`${name}: SonarQube still rejected it${rounds}${why}. I closed ${prRef(job)} and kept the branch.`);
     } else if (job.result === "tests failing") {
       items.push(`${name}: the tests still failed${rounds}, so I never opened a PR.`);
-    } else if (job.result === "gate timeout") {
+    } else if (job.result === "gate timeout" || job.result === "gate never answered") {
       items.push(`${name}: SonarQube never gave a verdict on ${prRef(job)} in time. It's open, but unchecked.`);
     } else if (job.error !== undefined) {
       items.push(`${name}: failed outright: ${job.error}`);
@@ -215,7 +219,7 @@ function needsYou(facts: NightFacts): string[] {
   const refs = (jobs: readonly FixJob[]) => list(jobs.map((job) => prRef(job)), MAX_LIST, (n) => `and ${n} more in the table below`).join(", ");
   const items: string[] = [];
   const green = facts.fixJobs.filter((j) => j.result === "passed" && j.prNumber !== undefined);
-  const unchecked = facts.fixJobs.filter((j) => j.result === "gate timeout" && j.prNumber !== undefined);
+  const unchecked = facts.fixJobs.filter((j) => (j.result === "gate timeout" || j.result === "gate never answered") && j.prNumber !== undefined);
   const closed = facts.fixJobs.filter((j) => j.result === "rejected by gate" && j.prNumber !== undefined);
   const waiting = facts.fixJobs.filter((j) => j.waiting !== undefined);
   const failed = facts.fixJobs.filter((j) => j.error !== undefined).length + facts.otherJobs.filter((j) => j.outcome === "failed").length;
@@ -247,7 +251,8 @@ function details(facts: NightFacts, events: readonly Timed[], wrong: readonly st
     out.push("| Repo | Rule and message | Rounds | Gate | Result | PR |", "|---|---|---|---|---|---|");
     for (const job of facts.fixJobs) {
       const gate = job.gates.length === 0 ? undefined : job.gates.map((g) => g.status).join(" → ");
-      const result = job.result ?? (job.waiting !== undefined ? `waiting (${job.waiting.kind})` : job.error !== undefined ? "failed" : job.tried ? "unfinished" : "not started");
+      const displayResult = job.result === "gate timeout" ? "gate never answered" : job.result;
+      const result = displayResult ?? (job.waiting !== undefined ? `waiting (${job.waiting.kind})` : job.error !== undefined ? "failed" : job.tried ? "unfinished" : "not started");
       const rule = job.message === undefined ? (job.rule ?? job.issueKey) : `${job.rule ?? job.issueKey}: ${job.message}`;
       out.push(`| ${cell(job.repo)} | ${cell(rule)} | ${cell(job.rounds)} | ${cell(gate)} | ${cell(result)} | ${job.prNumber === undefined ? "—" : prRef(job)} |`);
     }
@@ -264,6 +269,7 @@ function details(facts: NightFacts, events: readonly Timed[], wrong: readonly st
     `- End: ${t(facts.end)}, ${ended}`,
     `- Duration: ${facts.start === undefined || facts.end === undefined ? "—" : formatDuration(facts.end - facts.start)}`,
     `- Tirion runs used: ${facts.budget === undefined ? "unknown" : `${facts.budget.used} of ${facts.budget.max}`}`,
+    ...(facts.fallbackBudget === undefined ? [] : [`- Fallback runs used: ${facts.fallbackBudget.used} of ${facts.fallbackBudget.max}`]),
     `- Models: ${facts.models.length === 0 ? "none" : facts.models.join(", ")}`,
     `- Omega durable run: ${runs === "" ? "none recorded" : runs}`,
     `- Restarts recovered: ${facts.restarts.length}`,

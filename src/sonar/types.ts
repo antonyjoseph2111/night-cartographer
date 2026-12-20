@@ -80,10 +80,18 @@ export interface GateCondition {
 
 export type PrGateStatus = "OK" | "ERROR" | "TIMEOUT";
 
+export type PrGateCheckStatus = "OK" | "ERROR" | "PENDING";
+
 export interface PrGateResult {
   readonly status: PrGateStatus;
   readonly conditions: readonly GateCondition[];
   readonly newIssues: readonly SonarIssue[];
   /** Status polls made, the last included. */
   readonly polls: number;
+}
+
+export interface PrGateCheck {
+  readonly status: PrGateCheckStatus;
+  readonly conditions: readonly GateCondition[];
+  readonly newIssues: readonly SonarIssue[];
 }

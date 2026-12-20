@@ -8,12 +8,12 @@ models:
   verifier: { profile: claude-plan, model: claude-haiku-5-5 }
   reporter: { profile: claude-plan, model: claude-haiku-5-5 }
   # Used for a job that has waited on a usage limit longer than limits.max_wait_minutes.
-  fallback: { profile: google, model: gemini-flash-latest }
+  fallback: { profile: google, model: gemini-3.8-flash }
 
 # A job that hits a usage or rate limit goes back to the queue instead of failing.
 limits:
   # Wait at most this long for the limit to reset, then run on models.fallback.
-  max_wait_minutes: 120
+  max_wait_minutes: 45
   # How long to wait when Tirion does not say when the limit resets.
   default_wait_minutes: 15
 
@@ -24,7 +24,39 @@ limits:
 #     testCommand: npm ci && npm test  # run with /bin/sh -c in the worktree
 #     defaultBranch: main
 #     cloneUrl: https://github.com/acme/shop.git   # optional; this is the default
-repos: []
+repos:
+  - name: actual
+    fork: antonyjoseph2111/actual
+    owner: antonyjoseph2111
+    repo: actual
+    base: master
+    defaultBranch: master
+    sonarProjectKey: antonyjoseph2111_actual
+    cloneUrl: https://github.com/antonyjoseph2111/actual.git
+    installCommand: corepack yarn install --immutable
+    installTimeoutMinutes: 10
+    testTimeoutMinutes: 15
+    gateTimeoutMinutes: 30
+    maxInFlightPrs: 4
+    preflightTestCommand: corepack yarn workspace @actual-app/sync-server test
+    testCommand: corepack yarn test
+    packages:
+      packages/loot-core:
+        commands:
+          - corepack yarn workspace @actual-app/core test:node
+          - corepack yarn workspace @actual-app/core test:web
+        typecheck: corepack yarn workspace @actual-app/core typecheck
+        timeoutMinutes: 15
+      packages/desktop-client:
+        commands:
+          - corepack yarn workspace @actual-app/web test
+        typecheck: corepack yarn workspace @actual-app/web typecheck
+        timeoutMinutes: 15
+      packages/sync-server:
+        commands:
+          - corepack yarn workspace @actual-app/sync-server test
+        typecheck: corepack yarn workspace @actual-app/sync-server typecheck
+        timeoutMinutes: 10
 
 # Sonar-fix jobs: how many of a sweep's top issues get a job, and how many repair rounds a job may
 # take after its first fix when tests or the quality gate fail.
@@ -36,3 +68,4 @@ sonar_fix:
 # Spend budget: Tirion runs (fixes and repairs) allowed per night. Once reached, no new fix job starts.
 budget:
   max_tirion_runs_per_night: 80
+  max_fallback_runs_per_night: 10

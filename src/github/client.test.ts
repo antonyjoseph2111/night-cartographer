@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { fakeGitHub } from "../../test/fixtures/gatekeeper/fakes.js";
-import { GitHubApiError, createGitHubClient, githubErrorDetail, loadGitHubConfig, type HttpFetch } from "./client.js";
+import { GitHubApiError, assertAllowedTarget, createGitHubClient, githubErrorDetail, loadGitHubConfig, type HttpFetch } from "./client.js";
 
 const TOKEN = "ghp_secret_token";
 
@@ -58,6 +58,38 @@ describe("createGitHubClient", () => {
     expect(await createGitHubClient({ token: TOKEN }, fetch).createPullRequest("a/b", { title: "", head: "", base: "", body: "" })).toEqual({
       number: 4, url: "", state: "", head: "",
     });
+  });
+
+  it("refuses any PR operation targeting a non-configured repo or wrong base branch", async () => {
+    const gh = fakeGitHub("antonyjoseph2111/actual");
+    const client = createGitHubClient(
+      { token: TOKEN, allowedTargets: [{ repo: "antonyjoseph2111/actual", base: "master" }] },
+      gh.fetch,
+    );
+
+    await expect(
+      client.createPullRequest("actualbudget/actual", { title: "fix", head: "nightshift/x", base: "master", body: "" }),
+    ).rejects.toThrow('fork safety: refused GitHub PR operation targeting "actualbudget/actual"');
+    await expect(client.findOpenPullRequest("actualbudget/actual", "nightshift/x")).rejects.toThrow("fork safety");
+    await expect(client.closePullRequest("actualbudget/actual", 1)).rejects.toThrow("fork safety");
+    await expect(client.listComments("actualbudget/actual", 1)).rejects.toThrow("fork safety");
+    await expect(client.addComment("actualbudget/actual", 1, "hi")).rejects.toThrow("fork safety");
+    await expect(
+      client.createPullRequest("antonyjoseph2111/actual", { title: "fix", head: "nightshift/x", base: "main", body: "" }),
+    ).rejects.toThrow('fork safety: refused PR base "main" on "antonyjoseph2111/actual" (expected "master")');
+    await expect(
+      client.createPullRequest("antonyjoseph2111/actual", { title: "fix", head: "other:nightshift/x", base: "master", body: "" }),
+    ).rejects.toThrow("fork safety: refused cross-repo PR head");
+    expect(gh.calls).toEqual([]);
+
+    const pr = await client.createPullRequest("antonyjoseph2111/actual", {
+      title: "fix",
+      head: "nightshift/x",
+      base: "master",
+      body: "body",
+    });
+    expect(pr.number).toBe(1);
+    expect(() => assertAllowedTarget([], "antonyjoseph2111/actual")).toThrow("(allowed: none)");
   });
 });
 

@@ -48,7 +48,7 @@ describe("tirionStep run", () => {
     expect(args()).toEqual([
       "--prompt", `@${join(dir, "task.md")}`, "--cd", worktree, "--format", "result-json",
       "--prompt-permission-mode", "fail-on-ask", "--timeout", "1200",
-      "--build-provider-profile", "google", "--build-base-model", "gemini-flash-latest", "--in-process",
+      "--build-provider-profile", "google", "--build-base-model", "gemini-3.8-flash", "--in-process",
     ]);
   });
 

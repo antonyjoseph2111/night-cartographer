@@ -19,6 +19,9 @@ export const LIMITED_REASON_PREFIX = "limited: ";
 /** Prefix of the queue `defer` reason for a job held back for another reason (for example a spent budget). */
 export const HELD_REASON_PREFIX = "held: ";
 
+/** Prefix of the queue `defer` reason for a job waiting on an open PR's SonarQube quality gate. */
+export const GATE_WAIT_REASON_PREFIX = "gate-wait: ";
+
 /** Why a job must not start now, and until when. */
 export interface Hold {
   readonly reason: string;
@@ -29,7 +32,13 @@ export interface Hold {
 export type AdmitJob = (job: Job, now: number) => Hold | undefined;
 
 /** Default for how long a job may stay limited before its handler switches to a fallback. */
-export const DEFAULT_MAX_LIMIT_WAIT_MS = 2 * 60 * 60_000;
+export const DEFAULT_MAX_LIMIT_WAIT_MS = 45 * 60_000;
+
+export interface FallbackBudgetView {
+  hasRoom(): boolean;
+  used(): number;
+  max: number;
+}
 
 export interface ProcessDeps {
   readonly queue: WorkQueue;
@@ -43,6 +52,8 @@ export interface ProcessDeps {
   readonly now?: () => number;
   /** A limited job never waits past `limitedSince + maxLimitWaitMs`, so its fallback starts on time. */
   readonly maxLimitWaitMs?: number;
+  /** When exhausted, limited jobs stop falling back and wait for the primary limit to reset. */
+  readonly fallbackBudget?: FallbackBudgetView;
   /** Checked after leasing a job and before its saga runs. */
   readonly admit?: AdmitJob;
   /** Called with every outcome but `idle` (the run log records them). */
@@ -56,6 +67,8 @@ export type ProcessOutcome =
   | { readonly kind: "limited"; readonly jobId: string; readonly reason: string; readonly until: number; readonly why: string }
   /** Not a failure either: held back (for example by a spent budget) and back in the queue until `until`. */
   | { readonly kind: "held"; readonly jobId: string; readonly reason: string; readonly until: number }
+  /** Waiting on an external SonarQube PR gate while the worker processes other jobs. */
+  | { readonly kind: "waiting"; readonly jobId: string; readonly reason: string; readonly until: number }
   | { readonly kind: "failed"; readonly jobId: string; readonly error: string };
 
 /** The saga epoch a job runs in. One epoch per job: a resumed job continues the same epoch. */
@@ -71,6 +84,8 @@ export function describeOutcome(outcome: ProcessOutcome): string {
       return `job ${outcome.jobId} limited (${outcome.reason}); waiting until ${new Date(outcome.until).toISOString()} (${outcome.why})`;
     case "held":
       return `job ${outcome.jobId} held (${outcome.reason}); not running it until ${new Date(outcome.until).toISOString()}`;
+    case "waiting":
+      return `job ${outcome.jobId} waiting (${outcome.reason}); next check at ${new Date(outcome.until).toISOString()}`;
     case "failed":
       return `job ${outcome.jobId} failed: ${outcome.error}`;
   }
@@ -92,11 +107,24 @@ export interface LimitWait {
 }
 
 /**
- * When a parked job runs again: at the step's resume time, but no later than the end of its max limit
- * wait (counted from its first limit) while that end is still ahead.
+ * When a parked job runs again: at the step's resume time, capped at the end of its max limit
+ * wait (counted from its first limit) while that end is still ahead — unless the fallback budget
+ * is exhausted, in which case it waits for the primary limit to reset with no max wait.
  */
-export function limitWait(parked: StepParked, now: number, since: number | undefined, maxWaitMs: number): LimitWait {
+export function limitWait(
+  parked: StepParked,
+  now: number,
+  since: number | undefined,
+  maxWaitMs: number,
+  fallbackBudget?: FallbackBudgetView,
+): LimitWait {
   const { resumeAt, resumeNote } = parked;
+  if (fallbackBudget !== undefined && !fallbackBudget.hasRoom()) {
+    return {
+      until: Math.max(now, resumeAt),
+      why: `fallback budget used up (${fallbackBudget.used()}/${fallbackBudget.max}), waiting for the Claude limit to reset`,
+    };
+  }
   const deadline = (since ?? now) + maxWaitMs;
   if (deadline > now && resumeAt > deadline) return { until: deadline, why: "max limit wait ends then; runs on the fallback model" };
   return { until: Math.max(now, resumeAt), why: resumeNote };
@@ -143,9 +171,21 @@ export async function processNextJob(deps: ProcessDeps): Promise<ProcessOutcome>
     return { kind: "held", jobId, reason, until };
   };
   const park = (parked: StepParked): ProcessOutcome => {
+    if (parked.waitKind === "gate") {
+      const at = now();
+      try {
+        deps.queue.defer(lease.leaseId, `${GATE_WAIT_REASON_PREFIX}${parked.message}`, { retryInMs: Math.max(0, parked.resumeAt - at), now: at });
+      } catch (settleError) {
+        return { kind: "failed", jobId, error: `${parked.message}; lease lost: ${errorMessage(settleError)}` };
+      }
+      return { kind: "waiting", jobId, reason: parked.message, until: parked.resumeAt };
+    }
     if (!parked.countsAsLimit) return hold({ reason: parked.message, until: parked.resumeAt });
     const at = now();
-    const wait = limitWait(parked, at, since, deps.maxLimitWaitMs ?? DEFAULT_MAX_LIMIT_WAIT_MS);
+    const wait = limitWait(parked, at, since, deps.maxLimitWaitMs ?? DEFAULT_MAX_LIMIT_WAIT_MS, deps.fallbackBudget);
+    if (deps.fallbackBudget !== undefined && !deps.fallbackBudget.hasRoom()) {
+      deps.log?.(`job ${jobId}: ${wait.why}`);
+    }
     try {
       deps.queue.defer(lease.leaseId, `${LIMITED_REASON_PREFIX}${parked.message}`, { retryInMs: wait.until - at, now: at });
     } catch (settleError) {
@@ -188,13 +228,34 @@ export interface DrainOptions {
 /** Processes jobs until the queue is idle (with `exitWhenIdle`), else forever. */
 export async function drainQueue(deps: ProcessDeps, options: DrainOptions): Promise<ProcessOutcome[]> {
   const outcomes: ProcessOutcome[] = [];
+  const now = deps.now ?? Date.now;
+  let lastZeroIdleAt: number | undefined;
   for (;;) {
     const outcome = await processNextJob(deps);
     if (outcome.kind === "idle") {
-      if (options.exitWhenIdle) return outcomes;
+      if (options.exitWhenIdle) {
+        const gateWaiting = deps.queue
+          .list()
+          .filter((item) => item.state === "queued" && item.lastError?.startsWith(GATE_WAIT_REASON_PREFIX));
+        if (gateWaiting.length === 0) return outcomes;
+        const current = now();
+        const nextAt = Math.min(...gateWaiting.map((item) => item.notBefore ?? current));
+        const waitMs = Math.max(0, nextAt - current);
+        if (waitMs > 0) {
+          lastZeroIdleAt = undefined;
+          await options.sleep(waitMs);
+          // Guard against frozen fake clocks in tests with noSleep.
+          if (now() === current) return outcomes;
+          continue;
+        }
+        if (lastZeroIdleAt === current) return outcomes;
+        lastZeroIdleAt = current;
+        continue;
+      }
       await options.sleep(options.pollMs);
       continue;
     }
+    lastZeroIdleAt = undefined;
     deps.log?.(describeOutcome(outcome));
     deps.onOutcome?.(outcome);
     outcomes.push(outcome);

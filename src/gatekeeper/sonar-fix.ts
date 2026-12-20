@@ -1,12 +1,21 @@
 import { existsSync, mkdirSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { WorkQueue } from "@future-agi/omega-core";
 import type { JsonObject, JsonValue } from "@future-agi/omega-core";
-import { describeModel, repoNamed, type NightshiftConfig, type RepoConfig } from "../config/nightshift.js";
+import {
+  describeModel,
+  modelFor,
+  repoNamed,
+  selectPackageTests,
+  testPromptCommandForIssue,
+  type NightshiftConfig,
+  type RepoConfig,
+} from "../config/nightshift.js";
 import type { GitHubClient } from "../github/client.js";
 import type { Job } from "../jobs/job.js";
 import { selectModel } from "../jobs/tirion-job.js";
 import { StepParked, type SagaStep } from "../saga/saga.js";
-import type { PrGateOptions, SonarClient } from "../sonar/client.js";
+import { DEFAULT_POLL, nextDelay, type PrGateOptions, type SonarClient } from "../sonar/client.js";
 import { parseGate, parseIssue } from "../sonar/parse.js";
 import { topIssues } from "../sonar/top-issues.js";
 import type { SonarIssue } from "../sonar/types.js";
@@ -14,8 +23,22 @@ import { killRecordedGroup, pidFilePath } from "../tirion/process-group.js";
 import type { TirionRunner } from "../tirion/runner.js";
 import { tirionStep } from "../tirion/step.js";
 import type { JobContext } from "../worker/process.js";
+import { GATE_WAIT_REASON_PREFIX } from "../worker/process.js";
 import { nextNightStart, type TirionBudget } from "./budget.js";
-import { commitAll, ensureClone, ensureWorktree, headSha, pushBranch, resetTo, runTests, type GitContext } from "./git.js";
+import {
+  changedFilesBetween,
+  commitAll,
+  ensureBaseCheckout,
+  ensureClone,
+  ensureWorktree,
+  ensureWorktreeInstalled,
+  headSha,
+  pushBranch,
+  resetTo,
+  runTestCommands,
+  type GitContext,
+} from "./git.js";
+import { openInFlightTracker, type InFlightPrTracker } from "./in-flight.js";
 import { fixPrompt, repairPrompt, type RepairFeedback } from "./prompt.js";
 import { latest, withRunLog } from "./run-log.js";
 
@@ -56,6 +79,8 @@ export interface GatekeeperDeps {
   /** For git over HTTPS to github.com; never logged, passed to git in its environment. */
   readonly githubToken: () => string | undefined;
   readonly budget: TirionBudget;
+  readonly fallbackBudget?: TirionBudget;
+  readonly inFlight?: InFlightPrTracker;
   readonly enqueue: (job: Job) => { readonly deduped: boolean };
   readonly tirionBin?: string;
   readonly tirionRunner?: TirionRunner;
@@ -89,7 +114,8 @@ export function roundVerdict(prior: Prior, round: number, testCommand: string): 
   if (test["passed"] !== true) {
     const exitCode = typeof test["exit_code"] === "number" ? test["exit_code"] : -1;
     const outputTail = typeof test["output_tail"] === "string" ? test["output_tail"] : "";
-    return { kind: "failed", feedback: { kind: "tests", testCommand, exitCode, outputTail } };
+    const failedCommand = typeof test["test_command"] === "string" ? test["test_command"] : testCommand;
+    return { kind: "failed", feedback: { kind: "tests", testCommand: failedCommand, exitCode, outputTail } };
   }
   const gate = obj(prior[`gate-${round}`]);
   if (gate["gate_status"] === "OK") return { kind: "passed" };
@@ -164,11 +190,16 @@ export function sonarFixSteps(job: Job, context: JobContext, deps: GatekeeperDep
   const clonePath = join(dataDir, "repos", safeId(repo.name));
   const worktree = join(dataDir, "worktrees", id);
   const stateDir = join(dataDir, "tirion");
+  const gateDir = join(dataDir, "gate");
+  const inFlight = deps.inFlight ?? openInFlightTracker(join(gateDir, "in-flight.json"));
   const branch = branchFor(issue.key);
   const rounds = config.sonarFix.maxRepairRounds;
   const gitContext = (): GitContext => ({ remoteUrl: repo.cloneUrl, token: deps.githubToken() });
+  const installSpec =
+    repo.installCommand === undefined ? undefined : { command: repo.installCommand, timeoutMs: repo.installTimeoutMs };
+  const promptTestCommand = testPromptCommandForIssue(repo, issue.path);
   const shouldRun = (prior: Prior, round: number): boolean =>
-    round === 0 ? true : roundVerdict(prior, round - 1, repo.testCommand).kind === "failed";
+    round === 0 ? true : roundVerdict(prior, round - 1, promptTestCommand).kind === "failed";
 
   // What the morning report says about this job; copied into the run log with the worktree and done steps.
   const issueFacts = {
@@ -182,14 +213,19 @@ export function sonarFixSteps(job: Job, context: JobContext, deps: GatekeeperDep
   const worktreeStep: SagaStep = {
     stepId: "worktree",
     run: async () => {
-      await ensureClone(clonePath, repo.defaultBranch, gitContext());
+      if (installSpec !== undefined || existsSync(join(clonePath, ".git", "HEAD"))) {
+        await ensureBaseCheckout(clonePath, repo.defaultBranch, gitContext(), installSpec);
+      } else {
+        await ensureClone(clonePath, repo.defaultBranch, gitContext());
+      }
       const { created } = await ensureWorktree(clonePath, worktree, branch, repo.defaultBranch);
+      await ensureWorktreeInstalled(clonePath, worktree, installSpec);
       return { ...issueFacts, branch, worktree, base: await headSha(worktree), created };
     },
     compensate: () => undefined,
   };
 
-  const stateFile = (key: string, kind: "base" | "budget") => join(stateDir, `${safeId(key)}.${kind}`);
+  const stateFile = (key: string, kind: "base" | "budget" | "fallback-budget") => join(stateDir, `${safeId(key)}.${kind}`);
 
   const fixStep = (round: number): SagaStep => ({
     stepId: `fix-${round}`,
@@ -213,11 +249,29 @@ export function sonarFixSteps(job: Job, context: JobContext, deps: GatekeeperDep
         }
         writeFileSync(budgetFile, "");
       }
-      const { choice, fallback } = selectModel(config, "fixer", context);
+      const selection = selectModel(config, "fixer", context, deps.fallbackBudget);
+      let choice = selection.choice;
+      let fallback = selection.fallback;
+      let fallbackExhausted = selection.fallbackExhausted === true;
+      const fallbackBudgetFile = stateFile(idempotencyKey, "fallback-budget");
+      if (fallback && deps.fallbackBudget !== undefined && !existsSync(fallbackBudgetFile)) {
+        if (await deps.fallbackBudget.take(`${job.step_id} ${stepId}`)) {
+          writeFileSync(fallbackBudgetFile, "");
+        } else {
+          choice = modelFor(config, "fixer");
+          fallback = false;
+          fallbackExhausted = true;
+        }
+      }
+      if (fallbackExhausted && deps.fallbackBudget !== undefined) {
+        log(
+          `job ${job.step_id} ${stepId}: fallback budget used up (${deps.fallbackBudget.used()}/${deps.fallbackBudget.max}), waiting for the Claude limit to reset`,
+        );
+      }
       if (fallback) log(`job ${job.step_id} ${stepId}: limited too long, running on fallback model ${describeModel(choice)}`);
-      const previous = round === 0 ? undefined : roundVerdict(priorResults, round - 1, repo.testCommand);
+      const previous = round === 0 ? undefined : roundVerdict(priorResults, round - 1, promptTestCommand);
       const prompt =
-        previous?.kind === "failed" ? repairPrompt(previous.feedback, repo.testCommand) : fixPrompt(issue, repo.testCommand);
+        previous?.kind === "failed" ? repairPrompt(previous.feedback, promptTestCommand) : fixPrompt(issue, promptTestCommand);
       const promptFile = join(dataDir, "prompts", `${id}-${stepId}.md`);
       mkdirSync(join(dataDir, "prompts"), { recursive: true });
       writeFileSync(promptFile, `${prompt}\n`);
@@ -245,6 +299,7 @@ export function sonarFixSteps(job: Job, context: JobContext, deps: GatekeeperDep
       // The base file stays: if this result is lost to a crash, compensation still resets to it. The
       // budget marker goes: a re-run then runs Tirion again, and that real run is counted.
       rmSync(budgetFile, { force: true });
+      rmSync(fallbackBudgetFile, { force: true });
       return {
         ...result,
         round,
@@ -269,8 +324,22 @@ export function sonarFixSteps(job: Job, context: JobContext, deps: GatekeeperDep
       const fix = priorResults[`fix-${round}`];
       if (skipped(fix)) return SKIPPED(round);
       if (obj(fix)["changed"] !== true) return { round, passed: false, no_change: true };
-      const run = await runTests(worktree, repo.testCommand, deps.testTimeoutMs ?? 30 * 60_000);
-      return { round, passed: run.passed, exit_code: run.exitCode, output_tail: run.outputTail, test_ms: run.durationMs };
+      await ensureWorktreeInstalled(clonePath, worktree, installSpec);
+      const changedFiles = repo.packages.length > 0 ? await changedFilesBetween(worktree, `origin/${repo.defaultBranch}`) : [];
+      const selected = selectPackageTests(repo, changedFiles);
+      const commands = selected.commands.map((c) => ({
+        command: c.command,
+        timeoutMs: deps.testTimeoutMs ?? c.timeoutMs,
+      }));
+      const run = await runTestCommands(worktree, commands);
+      return {
+        round,
+        passed: run.passed,
+        exit_code: run.exitCode,
+        output_tail: run.outputTail,
+        test_ms: run.durationMs,
+        ...(run.failedCommand === undefined ? {} : { test_command: run.failedCommand }),
+      };
     },
     compensate: () => undefined,
   });
@@ -279,6 +348,10 @@ export function sonarFixSteps(job: Job, context: JobContext, deps: GatekeeperDep
     stepId: `pr-${round}`,
     run: async ({ priorResults = {} }) => {
       if (obj(priorResults[`test-${round}`])["passed"] !== true) return SKIPPED(round);
+      const targetRepo = `${repo.owner}/${repo.repo}`;
+      if (targetRepo !== repo.fork) {
+        throw new Error(`fork safety: repo ${repo.name} fork "${repo.fork}" does not match "${targetRepo}"`);
+      }
       const pushedAt = now();
       await pushBranch(worktree, branch, gitContext());
       const sha = await headSha(worktree);
@@ -290,9 +363,10 @@ export function sonarFixSteps(job: Job, context: JobContext, deps: GatekeeperDep
         (await github.createPullRequest(repo.fork, {
           title: `Fix ${issue.rule}: ${issue.message}`.slice(0, 200),
           head: branch,
-          base: repo.defaultBranch,
+          base: repo.base,
           body: prBody(issue),
         }));
+      inFlight.mark(repo.name, job.step_id);
       if (existing === undefined) log(`job ${job.step_id}: opened PR #${pr.number} ${pr.url}`);
       return { round, pr_number: pr.number, pr_url: pr.url, sha, pushed_at: pushedAt, reused: existing !== undefined };
     },
@@ -301,24 +375,74 @@ export function sonarFixSteps(job: Job, context: JobContext, deps: GatekeeperDep
 
   const gateStep = (round: number): SagaStep => ({
     stepId: `gate-${round}`,
-    run: async ({ priorResults = {} }) => {
+    run: async ({ idempotencyKey, priorResults = {} }) => {
       const pr = obj(priorResults[`pr-${round}`]);
       if (skipped(priorResults[`pr-${round}`]) || typeof pr["pr_number"] !== "number") return SKIPPED(round);
+      const prNumber = pr["pr_number"];
       const pushedAt = typeof pr["pushed_at"] === "number" ? pr["pushed_at"] : now();
-      const gate = await deps.sonar().prGate(repo.sonarProjectKey, pr["pr_number"], {
-        ...deps.gatePoll,
+      const pollOpts = {
+        timeoutMs: deps.gatePoll?.timeoutMs ?? repo.gateTimeoutMs,
+        initialDelayMs: deps.gatePoll?.initialDelayMs ?? DEFAULT_POLL.initialDelayMs,
+        maxDelayMs: deps.gatePoll?.maxDelayMs ?? DEFAULT_POLL.maxDelayMs,
+        factor: deps.gatePoll?.factor ?? DEFAULT_POLL.factor,
+      };
+      const gateStateFile = join(gateDir, `${safeId(idempotencyKey)}.json`);
+      let state: { startedAt: number; polls: number; delayMs: number } = {
+        startedAt: now(),
+        polls: 1,
+        delayMs: pollOpts.initialDelayMs,
+      };
+      if (existsSync(gateStateFile)) {
+        try {
+          const parsed = JSON.parse(readFileSync(gateStateFile, "utf8")) as { startedAt?: number; polls?: number; delayMs?: number };
+          if (typeof parsed.startedAt === "number" && typeof parsed.polls === "number" && typeof parsed.delayMs === "number") {
+            state = { startedAt: parsed.startedAt, polls: parsed.polls, delayMs: parsed.delayMs };
+          }
+        } catch {
+          // Ignore corrupt gate poll state; start fresh.
+        }
+      }
+      const check = await deps.sonar().checkPrGate(repo.sonarProjectKey, prNumber, {
         ...(typeof pr["sha"] === "string" ? { commitSha: pr["sha"] } : {}),
         // Sonar dates have whole seconds
         analyzedAfter: pushedAt - 1000,
       });
-      log(`job ${job.step_id}: quality gate on PR #${pr["pr_number"]} (round ${round}): ${gate.status}`);
+      if (check.status === "PENDING") {
+        const remaining = pollOpts.timeoutMs - (now() - state.startedAt);
+        if (remaining <= 0) {
+          rmSync(gateStateFile, { force: true });
+          log(`job ${job.step_id}: quality gate on PR #${prNumber} (round ${round}): gate never answered after ${pollOpts.timeoutMs} ms`);
+          return JSON.parse(
+            JSON.stringify({ round, gate_status: "TIMEOUT", conditions: [], new_issues: [], polls: state.polls }),
+          ) as JsonObject;
+        }
+        const waitMs = Math.min(state.delayMs, remaining);
+        mkdirSync(gateDir, { recursive: true });
+        writeFileSync(
+          gateStateFile,
+          JSON.stringify({
+            startedAt: state.startedAt,
+            polls: state.polls + 1,
+            delayMs: nextDelay(state.delayMs, pollOpts),
+          }),
+        );
+        throw new StepParked(
+          `gate-${round}: waiting for SonarQube quality gate on PR #${prNumber}`,
+          now() + waitMs,
+          "waiting for SonarQube quality gate",
+          false,
+          "gate",
+        );
+      }
+      rmSync(gateStateFile, { force: true });
+      log(`job ${job.step_id}: quality gate on PR #${prNumber} (round ${round}): ${check.status}`);
       return JSON.parse(
         JSON.stringify({
           round,
-          gate_status: gate.status,
-          conditions: gate.conditions,
-          new_issues: gate.newIssues.map((newIssue) => issueSummary(newIssue)),
-          polls: gate.polls,
+          gate_status: check.status,
+          conditions: check.conditions,
+          new_issues: check.newIssues.map((newIssue) => issueSummary(newIssue)),
+          polls: state.polls,
         }),
       ) as JsonObject;
     },
@@ -329,7 +453,7 @@ export function sonarFixSteps(job: Job, context: JobContext, deps: GatekeeperDep
     stepId: "done",
     run: async ({ priorResults = {} }) => {
       const last = lastRound(priorResults, rounds);
-      const verdict = roundVerdict(priorResults, last, repo.testCommand);
+      const verdict = roundVerdict(priorResults, last, promptTestCommand);
       const prNumber = latest(undefined, priorResults, "pr_number");
       const prUrl = latest(undefined, priorResults, "pr_url");
       const base = {
@@ -339,24 +463,28 @@ export function sonarFixSteps(job: Job, context: JobContext, deps: GatekeeperDep
         ...(typeof prNumber === "number" ? { pr_number: prNumber } : {}),
         ...(typeof prUrl === "string" ? { pr_url: prUrl } : {}),
       };
-      if (verdict.kind === "passed") {
-        log(`job ${job.step_id}: quality gate passed; PR #${String(prNumber)} stays open for review`);
-        return { ...base, result: "passed" };
+      try {
+        if (verdict.kind === "passed") {
+          log(`job ${job.step_id}: quality gate passed; PR #${String(prNumber)} stays open for review`);
+          return { ...base, result: "passed" };
+        }
+        if (verdict.kind === "timeout") {
+          log(`job ${job.step_id}: gate never answered in time; PR #${String(prNumber)} stays open`);
+          return { ...base, result: "gate timeout" };
+        }
+        if (typeof prNumber !== "number") {
+          log(`job ${job.step_id}: tests still fail after ${last} repair round(s); no PR was opened`);
+          return { ...base, result: "tests failing" };
+        }
+        const github = deps.github();
+        const comments = await github.listComments(repo.fork, prNumber);
+        if (!comments.some((body) => body.includes(REJECTED_MARKER))) await github.addComment(repo.fork, prNumber, closingComment(last, verdict));
+        await github.closePullRequest(repo.fork, prNumber);
+        log(`job ${job.step_id}: rejected by gate after ${last} repair round(s); closed PR #${prNumber} (branch kept)`);
+        return { ...base, result: "rejected by gate" };
+      } finally {
+        inFlight.clear(repo.name, job.step_id);
       }
-      if (verdict.kind === "timeout") {
-        log(`job ${job.step_id}: no quality gate result in time; PR #${String(prNumber)} stays open`);
-        return { ...base, result: "gate timeout" };
-      }
-      if (typeof prNumber !== "number") {
-        log(`job ${job.step_id}: tests still fail after ${last} repair round(s); no PR was opened`);
-        return { ...base, result: "tests failing" };
-      }
-      const github = deps.github();
-      const comments = await github.listComments(repo.fork, prNumber);
-      if (!comments.some((body) => body.includes(REJECTED_MARKER))) await github.addComment(repo.fork, prNumber, closingComment(last, verdict));
-      await github.closePullRequest(repo.fork, prNumber);
-      log(`job ${job.step_id}: rejected by gate after ${last} repair round(s); closed PR #${prNumber} (branch kept)`);
-      return { ...base, result: "rejected by gate" };
     },
     compensate: () => undefined,
   };
@@ -395,4 +523,38 @@ export function budgetAdmission(budget: TirionBudget) {
           reason: `spend budget reached: ${budget.used()}/${budget.max} tirion runs tonight (${budget.night}); no new fix jobs`,
           until: nextNightStart(now),
         };
+}
+
+/**
+ * Enforces both tonight's Tirion spend budget and the per-repo concurrent in-flight PR cap.
+ * Jobs that already have an open in-flight PR are always admitted so they can finish polling or
+ * repairing and free their slot.
+ */
+export function gatekeeperAdmission(
+  budget: TirionBudget,
+  inFlight: InFlightPrTracker,
+  config: NightshiftConfig,
+  queue?: Pick<WorkQueue, "list">,
+) {
+  const budgetCheck = budgetAdmission(budget);
+  return (job: Job, now: number) => {
+    if (job.type !== SONAR_FIX_TYPE) return undefined;
+    if (inFlight.has(job.repo, job.step_id)) return undefined;
+    const budgetHold = budgetCheck(job, now);
+    if (budgetHold !== undefined) return budgetHold;
+    const repo = repoNamed(config, job.repo);
+    const active = inFlight.count(repo.name, queue);
+    if (active < repo.maxInFlightPrs) return undefined;
+    const gateWaiters = (queue?.list() ?? []).filter(
+      (item) =>
+        item.state === "queued" &&
+        item.lastError?.startsWith(GATE_WAIT_REASON_PREFIX) &&
+        typeof item.notBefore === "number",
+    );
+    const nextGateAt = gateWaiters.length > 0 ? Math.min(...gateWaiters.map((item) => item.notBefore!)) : now + 15_000;
+    return {
+      reason: `in-flight PR cap reached (${active}/${repo.maxInFlightPrs} PRs waiting for gate on ${repo.name})`,
+      until: Math.max(now + 1, nextGateAt),
+    };
+  };
 }

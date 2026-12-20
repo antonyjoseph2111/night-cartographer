@@ -21,17 +21,45 @@ export interface LimitsConfig {
   readonly defaultWaitMs: number;
 }
 
+/** Per-package test and typecheck commands mapped by repository path prefix. */
+export interface PackageTestConfig {
+  readonly prefix: string;
+  readonly commands: readonly string[];
+  readonly typecheck?: string;
+  readonly timeoutMs?: number;
+}
+
 /** One target repository: a fork we push branches to and open PRs on, and its SonarQube project. */
 export interface RepoConfig {
   readonly name: string;
+  /** GitHub owner (for example `antonyjoseph2111`). */
+  readonly owner: string;
+  /** GitHub repository name (for example `actual`). */
+  readonly repo: string;
   /** `owner/repo` on GitHub. */
   readonly fork: string;
+  /** Target PR base branch (for example `master`). */
+  readonly base: string;
   readonly sonarProjectKey: string;
-  /** Run with `/bin/sh -c` in the worktree; exit 0 means the tests pass. */
+  /** Default test command run with `/bin/sh -c` when no package prefix matches. */
   readonly testCommand: string;
   readonly defaultBranch: string;
   /** Where to clone and push; default `https://github.com/<fork>.git`. */
   readonly cloneUrl: string;
+  /** Optional dependency install command run in the base checkout and reused in worktrees. */
+  readonly installCommand?: string;
+  /** Path-prefix to package test/typecheck commands mapping. */
+  readonly packages: readonly PackageTestConfig[];
+  /** Optional test command used by `nightshift preflight` (defaults to first package command, else `testCommand`). */
+  readonly preflightTestCommand?: string;
+  /** Per-repo install timeout in ms. */
+  readonly installTimeoutMs: number;
+  /** Per-repo test timeout in ms. */
+  readonly testTimeoutMs: number;
+  /** Per-repo SonarQube PR gate timeout in ms. */
+  readonly gateTimeoutMs: number;
+  /** Maximum concurrent in-flight PRs waiting for their gate on this repo. */
+  readonly maxInFlightPrs: number;
 }
 
 export interface SonarFixConfig {
@@ -44,6 +72,8 @@ export interface SonarFixConfig {
 export interface BudgetConfig {
   /** Tirion runs (fixes and repairs) allowed per night; past it no new fix job starts. */
   readonly maxTirionRunsPerNight: number;
+  /** Tirion runs on the fallback model allowed per night; past it limited jobs wait for reset. */
+  readonly maxFallbackRunsPerNight: number;
 }
 
 export interface NightshiftConfig {
@@ -56,6 +86,11 @@ export interface NightshiftConfig {
 
 const MINUTE_MS = 60_000;
 
+export const DEFAULT_INSTALL_TIMEOUT_MS = 10 * MINUTE_MS;
+export const DEFAULT_TEST_TIMEOUT_MS = 30 * MINUTE_MS;
+export const DEFAULT_GATE_TIMEOUT_MS = 30 * MINUTE_MS;
+export const DEFAULT_MAX_IN_FLIGHT_PRS = 4;
+
 export const DEFAULT_CONFIG: NightshiftConfig = {
   models: {
     agents: {
@@ -64,12 +99,12 @@ export const DEFAULT_CONFIG: NightshiftConfig = {
       verifier: { profile: "claude-plan", model: "claude-haiku-5-5" },
       reporter: { profile: "claude-plan", model: "claude-haiku-5-5" },
     },
-    fallback: { profile: "google", model: "gemini-flash-latest" },
+    fallback: { profile: "google", model: "gemini-3.8-flash" },
   },
-  limits: { maxWaitMs: 120 * MINUTE_MS, defaultWaitMs: 15 * MINUTE_MS },
+  limits: { maxWaitMs: 45 * MINUTE_MS, defaultWaitMs: 15 * MINUTE_MS },
   repos: [],
   sonarFix: { topIssues: 25, maxRepairRounds: 2 },
-  budget: { maxTirionRunsPerNight: 80 },
+  budget: { maxTirionRunsPerNight: 80, maxFallbackRunsPerNight: 10 },
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -118,6 +153,64 @@ const FORK_SHAPE = (value: string): boolean => {
   return parts.length === 2 && parts.every((p) => p !== "" && p.trim() === p);
 };
 
+const pickValue = (obj: Record<string, unknown>, ...keys: readonly string[]): unknown => {
+  for (const key of keys) {
+    if (obj[key] !== undefined) return obj[key];
+  }
+  return undefined;
+};
+
+/** Strips leading `./` and trailing `/` for consistent prefix matching. */
+export function normalizePathPrefix(prefix: string): string {
+  return prefix.trim().replace(/^\.\//, "").replace(/\/+$/, "");
+}
+
+function githubUrlRepo(url: string): string | undefined {
+  const https = /^https?:\/\/github\.com\/([^/]+\/[^/#?]+?)(?:\.git)?\/?$/i.exec(url);
+  if (https?.[1] !== undefined) return https[1];
+  const ssh = /^git@github\.com:([^/]+\/[^/]+?)(?:\.git)?$/i.exec(url);
+  return ssh?.[1];
+}
+
+function parsePackages(value: unknown, where: string): PackageTestConfig[] {
+  if (value === undefined || value === null) return [];
+  if (!isRecord(value)) throw new Error(`${where} must be a mapping of path prefix to test config`);
+  const packages: PackageTestConfig[] = [];
+  for (const [rawPrefix, rawEntry] of Object.entries(value)) {
+    const prefix = normalizePathPrefix(rawPrefix);
+    if (prefix === "") throw new Error(`${where}: package prefix must be non-blank`);
+    const entryWhere = `${where}.${rawPrefix}`;
+    if (!isRecord(rawEntry)) throw new Error(`${entryWhere} must be a mapping with commands`);
+    const rawCommands = rawEntry["commands"];
+    const commands: string[] = [];
+    if (typeof rawCommands === "string") {
+      if (!nonBlank(rawCommands)) throw new Error(`${entryWhere}.commands must be a non-blank string or list`);
+      commands.push(rawCommands.trim());
+    } else if (Array.isArray(rawCommands)) {
+      if (rawCommands.length === 0) throw new Error(`${entryWhere}.commands must not be empty`);
+      for (const cmd of rawCommands) {
+        if (!nonBlank(cmd)) throw new Error(`${entryWhere}.commands entries must be non-blank strings`);
+        commands.push(cmd.trim());
+      }
+    } else {
+      throw new Error(`${entryWhere}.commands must be a non-blank string or list`);
+    }
+    const rawTypecheck = rawEntry["typecheck"];
+    if (rawTypecheck !== undefined && !nonBlank(rawTypecheck)) {
+      throw new Error(`${entryWhere}.typecheck must be a non-blank string`);
+    }
+    const rawTimeout = pickValue(rawEntry, "timeoutMinutes", "timeout_minutes");
+    const timeoutMs = rawTimeout === undefined ? undefined : minutes(rawTimeout, `${entryWhere}.timeoutMinutes`, 0);
+    packages.push({
+      prefix,
+      commands,
+      ...(rawTypecheck === undefined ? {} : { typecheck: rawTypecheck.trim() }),
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    });
+  }
+  return packages;
+}
+
 function parseRepo(value: unknown, index: number): RepoConfig {
   const where = `repos[${index}]`;
   if (!isRecord(value)) throw new Error(`${where} must be a mapping`);
@@ -126,17 +219,74 @@ function parseRepo(value: unknown, index: number): RepoConfig {
     if (!nonBlank(v)) throw new Error(`${where}.${key} must be a non-blank string`);
     return v.trim();
   };
-  const fork = field("fork");
-  if (!FORK_SHAPE(fork)) throw new Error(`${where}.fork must look like owner/repo, got "${fork}"`);
-  const cloneUrl = value["cloneUrl"];
-  if (cloneUrl !== undefined && !nonBlank(cloneUrl)) throw new Error(`${where}.cloneUrl must be a non-blank string`);
+  const optionalString = (key: string, ...aliases: readonly string[]): string | undefined => {
+    const v = pickValue(value, key, ...aliases);
+    if (v === undefined || v === null) return undefined;
+    if (!nonBlank(v)) throw new Error(`${where}.${key} must be a non-blank string`);
+    return v.trim();
+  };
+  const rawOwner = optionalString("owner");
+  const rawRepo = optionalString("repo");
+  const rawFork = optionalString("fork");
+  if (rawOwner !== undefined && rawOwner.includes("/")) throw new Error(`${where}.owner must not contain /`);
+  if (rawRepo !== undefined && rawRepo.includes("/")) throw new Error(`${where}.repo must not contain /`);
+  let fork: string;
+  if (rawFork !== undefined) {
+    if (!FORK_SHAPE(rawFork)) throw new Error(`${where}.fork must look like owner/repo, got "${rawFork}"`);
+    fork = rawFork;
+  } else if (rawOwner !== undefined && rawRepo !== undefined) {
+    fork = `${rawOwner}/${rawRepo}`;
+  } else {
+    throw new Error(`${where}.fork must be a non-blank string`);
+  }
+  const [forkOwner = "", forkRepo = ""] = fork.split("/");
+  if (rawOwner !== undefined && rawOwner !== forkOwner) {
+    throw new Error(`${where}.owner "${rawOwner}" does not match fork "${fork}"`);
+  }
+  if (rawRepo !== undefined && rawRepo !== forkRepo) {
+    throw new Error(`${where}.repo "${rawRepo}" does not match fork "${fork}"`);
+  }
+  const owner = rawOwner ?? forkOwner;
+  const repo = rawRepo ?? forkRepo;
+
+  const rawDefaultBranch = optionalString("defaultBranch", "default_branch");
+  const rawBase = optionalString("base");
+  const defaultBranch = rawDefaultBranch ?? rawBase;
+  if (defaultBranch === undefined) throw new Error(`${where}.defaultBranch must be a non-blank string`);
+  const base = rawBase ?? defaultBranch;
+  if (base !== defaultBranch) {
+    throw new Error(`${where}.base "${base}" does not match defaultBranch "${defaultBranch}"`);
+  }
+
+  const rawCloneUrl = value["cloneUrl"];
+  if (rawCloneUrl !== undefined && !nonBlank(rawCloneUrl)) throw new Error(`${where}.cloneUrl must be a non-blank string`);
+  const cloneUrl = rawCloneUrl === undefined ? `https://github.com/${fork}.git` : rawCloneUrl.trim();
+  const ghRepo = githubUrlRepo(cloneUrl);
+  if (ghRepo !== undefined && ghRepo.toLowerCase() !== fork.toLowerCase()) {
+    throw new Error(`${where}.cloneUrl "${cloneUrl}" targets "${ghRepo}", expected fork "${fork}"`);
+  }
+
+  const installCommand = optionalString("installCommand", "install_command");
+  const preflightTestCommand = optionalString("preflightTestCommand", "preflight_test_command");
+  const packages = parsePackages(value["packages"], `${where}.packages`);
+
   return {
     name: field("name"),
+    owner,
+    repo,
     fork,
+    base,
     sonarProjectKey: field("sonarProjectKey"),
     testCommand: field("testCommand"),
-    defaultBranch: field("defaultBranch"),
-    cloneUrl: cloneUrl === undefined ? `https://github.com/${fork}.git` : cloneUrl.trim(),
+    defaultBranch,
+    cloneUrl,
+    ...(installCommand === undefined ? {} : { installCommand }),
+    packages,
+    ...(preflightTestCommand === undefined ? {} : { preflightTestCommand }),
+    installTimeoutMs: minutes(pickValue(value, "installTimeoutMinutes", "install_timeout_minutes"), `${where}.installTimeoutMinutes`, DEFAULT_INSTALL_TIMEOUT_MS),
+    testTimeoutMs: minutes(pickValue(value, "testTimeoutMinutes", "test_timeout_minutes"), `${where}.testTimeoutMinutes`, DEFAULT_TEST_TIMEOUT_MS),
+    gateTimeoutMs: minutes(pickValue(value, "gateTimeoutMinutes", "gate_timeout_minutes"), `${where}.gateTimeoutMinutes`, DEFAULT_GATE_TIMEOUT_MS),
+    maxInFlightPrs: count(pickValue(value, "maxInFlightPrs", "max_in_flight_prs"), `${where}.maxInFlightPrs`, DEFAULT_MAX_IN_FLIGHT_PRS, 1),
   };
 }
 
@@ -186,6 +336,12 @@ export function parseNightshiftConfig(doc: unknown): NightshiftConfig {
         DEFAULT_CONFIG.budget.maxTirionRunsPerNight,
         0,
       ),
+      maxFallbackRunsPerNight: count(
+        budget["max_fallback_runs_per_night"],
+        "budget.max_fallback_runs_per_night",
+        DEFAULT_CONFIG.budget.maxFallbackRunsPerNight,
+        0,
+      ),
     },
   };
 }
@@ -218,3 +374,51 @@ export function modelFor(config: NightshiftConfig, agent: string): ModelChoice {
 }
 
 export const describeModel = (choice: ModelChoice): string => `${choice.profile}/${choice.model}`;
+
+export interface SelectedCommand {
+  readonly command: string;
+  readonly timeoutMs: number;
+}
+
+export interface SelectedPackageTests {
+  readonly matchedPackages: readonly PackageTestConfig[];
+  readonly commands: readonly SelectedCommand[];
+}
+
+export function pathMatchesPrefix(filePath: string, prefix: string): boolean {
+  const normalizedFile = filePath.trim().replace(/^\.\//, "");
+  const normalizedPrefix = normalizePathPrefix(prefix);
+  if (normalizedPrefix === "") return false;
+  return normalizedFile === normalizedPrefix || normalizedFile.startsWith(`${normalizedPrefix}/`);
+}
+
+/**
+ * Picks the test and typecheck commands to run for a diff. Matches every configured package prefix
+ * touched by `changedFiles` (falling back to `repo.testCommand` when none match).
+ */
+export function selectPackageTests(repo: RepoConfig, changedFiles: readonly string[]): SelectedPackageTests {
+  const matchedPackages = repo.packages.filter((pkg) => changedFiles.some((file) => pathMatchesPrefix(file, pkg.prefix)));
+  if (matchedPackages.length === 0) {
+    return { matchedPackages: [], commands: [{ command: repo.testCommand, timeoutMs: repo.testTimeoutMs }] };
+  }
+  const commands: SelectedCommand[] = [];
+  const seen = new Set<string>();
+  const add = (command: string, timeoutMs: number) => {
+    if (seen.has(command)) return;
+    seen.add(command);
+    commands.push({ command, timeoutMs });
+  };
+  for (const pkg of matchedPackages) {
+    const timeoutMs = pkg.timeoutMs ?? repo.testTimeoutMs;
+    if (pkg.typecheck !== undefined) add(pkg.typecheck, timeoutMs);
+    for (const cmd of pkg.commands) add(cmd, timeoutMs);
+  }
+  return { matchedPackages, commands };
+}
+
+/** Command description passed into the fixer prompt for an issue path. */
+export function testPromptCommandForIssue(repo: RepoConfig, issuePath: string | undefined): string {
+  if (issuePath === undefined) return repo.testCommand;
+  const selected = selectPackageTests(repo, [issuePath]);
+  return selected.commands.map((c) => c.command).join(" && ");
+}

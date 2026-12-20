@@ -2,8 +2,9 @@ import { accessSync, constants, existsSync, mkdtempSync, rmSync, statSync, statf
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { parseFlags } from "../cli/flags.js";
-import { loadNightshiftConfig, type NightshiftConfig, type RepoConfig } from "../config/nightshift.js";
+import { describeModel, loadNightshiftConfig, type NightshiftConfig, type RepoConfig } from "../config/nightshift.js";
 import { gitAuthEnv, runCommand, runTests, type CommandResult, type TestRun } from "../gatekeeper/git.js";
+import { safeId } from "../gatekeeper/sonar-fix.js";
 import { resolveGitBin } from "../git-bin.js";
 import { GITHUB_API_URL, githubErrorDetail } from "../github/client.js";
 import { checkTimeZone } from "../report/render.js";
@@ -84,6 +85,7 @@ export interface PreflightDeps {
   readonly freeBytesAt?: (path: string) => number;
   readonly loadConfig?: (path: string) => NightshiftConfig;
   readonly configExists?: (path: string) => boolean;
+  readonly pathExists?: (path: string) => boolean;
 }
 
 const realGithubFetch: PreflightHttpFetch = (url, init) => fetch(url, init);
@@ -269,12 +271,20 @@ async function checkSingleFork(
   if (!repoResp.ok) {
     return `${repo.name} (${repo.fork}): GET repo answered ${repoResp.status}: ${githubErrorDetail(repoBody, token)}`;
   }
-  const repoJson = JSON.parse(repoBody) as { archived?: unknown; private?: unknown; permissions?: { push?: unknown } };
+  const repoJson = JSON.parse(repoBody) as {
+    archived?: unknown;
+    private?: unknown;
+    default_branch?: unknown;
+    permissions?: { push?: unknown };
+  };
   if (repoJson.archived === true) {
     return `${repo.name} (${repo.fork}): repository is archived`;
   }
   if (repoJson.permissions?.push !== true) {
     return `${repo.name} (${repo.fork}): GITHUB_TOKEN does not have push permission`;
+  }
+  if (typeof repoJson.default_branch === "string" && repoJson.default_branch !== repo.defaultBranch) {
+    return `${repo.name} (${repo.fork}): GitHub default_branch is "${repoJson.default_branch}", expected "${repo.defaultBranch}"`;
   }
   const scopeError = checkOAuthScopes(repoResp.headers?.get("x-oauth-scopes") ?? null, repoJson.private === true);
   if (scopeError !== undefined) return `${repo.name} (${repo.fork}): ${scopeError}`;
@@ -342,11 +352,13 @@ async function checkGithubAccess(
 
 async function checkRepoTests(
   config: NightshiftConfig,
+  dataDir: string,
   env: Readonly<Record<string, string | undefined>>,
   gitBinPath: string | undefined,
   testTimeoutMs: number,
   runCmd: NonNullable<PreflightDeps["runCmd"]>,
   runRepoTests: NonNullable<PreflightDeps["runRepoTests"]>,
+  pathExists: (path: string) => boolean,
 ): Promise<PreflightCheck> {
   if (config.repos.length === 0) {
     return { name: "repo-tests", ok: false, detail: "no repos configured in nightshift.yaml" };
@@ -355,6 +367,48 @@ async function checkRepoTests(
   const token = env["GITHUB_TOKEN"]?.trim();
   const problems: string[] = [];
   for (const repo of config.repos) {
+    const baseCheckout = join(dataDir, "repos", safeId(repo.name));
+    const useBaseCheckout =
+      repo.installCommand !== undefined || (repo.packages?.length ?? 0) > 0 || pathExists(join(baseCheckout, ".git"));
+    if (useBaseCheckout) {
+      try {
+        if (!pathExists(join(baseCheckout, ".git"))) {
+          problems.push(`${repo.name}: base checkout missing at ${baseCheckout} (expected ${repo.defaultBranch})`);
+          continue;
+        }
+        const branchRes = await runCmd(gitBinPath, ["-C", baseCheckout, "rev-parse", "--abbrev-ref", "HEAD"], {
+          env: tirionEnv(env as NodeJS.ProcessEnv),
+          timeoutMs: 15_000,
+        });
+        const branch = branchRes.stdout.trim();
+        if (branchRes.code !== 0 || branch !== repo.defaultBranch) {
+          problems.push(`${repo.name}: base checkout at ${baseCheckout} is on "${branch || "unknown"}", expected ${repo.defaultBranch}`);
+          continue;
+        }
+        if (repo.installCommand !== undefined) {
+          const installRes = await runCmd("/bin/sh", ["-c", repo.installCommand], {
+            cwd: baseCheckout,
+            env: tirionEnv(env as NodeJS.ProcessEnv),
+            timeoutMs: repo.installTimeoutMs,
+          });
+          if (installRes.code !== 0) {
+            const detail = (installRes.stderr || installRes.stdout).trim().slice(0, 200);
+            problems.push(`${repo.name}: install failed (exit ${installRes.code})${detail ? `: ${detail}` : ""}`);
+            continue;
+          }
+        }
+        const cmd = repo.preflightTestCommand ?? repo.packages[0]?.commands[0] ?? repo.testCommand;
+        const testRun = await runRepoTests(baseCheckout, cmd, Math.max(testTimeoutMs, repo.testTimeoutMs));
+        if (!testRun.passed) {
+          problems.push(`${repo.name}: ${cmd} exited ${testRun.exitCode}`);
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        problems.push(`${repo.name}: ${token ? message.split(token).join("***") : message}`);
+      }
+      continue;
+    }
+
     const scratch = mkdtempSync(join(tmpdir(), "nightshift-preflight-"));
     const cloneDir = join(scratch, "repo");
     try {
@@ -390,7 +444,7 @@ async function checkRepoTests(
   return {
     name: "repo-tests",
     ok: true,
-    detail: `${config.repos.length} repo(s) passed testCommand on a fresh clone`,
+    detail: `${config.repos.length} repo(s) passed preflight checkout, install, and tests`,
   };
 }
 
@@ -486,7 +540,10 @@ export async function runPreflight(args: PreflightArgs, deps: PreflightDeps = {}
         configCheck = {
           name: "config",
           ok: true,
-          detail: `${args.configPath}: ${config.repos.length} repo(s), top_issues=${config.sonarFix.topIssues}, max_tirion_runs=${config.budget.maxTirionRunsPerNight}`,
+          detail:
+            `${args.configPath}: ${config.repos.length} repo(s), top_issues=${config.sonarFix.topIssues}, ` +
+            `max_tirion_runs=${config.budget.maxTirionRunsPerNight}, fallback=${describeModel(config.models.fallback)}, ` +
+            `max_fallback_runs=${config.budget.maxFallbackRunsPerNight}`,
         };
       }
     } catch (error) {
@@ -513,7 +570,16 @@ export async function runPreflight(args: PreflightArgs, deps: PreflightDeps = {}
   const testsCheck =
     effectiveConfig === undefined
       ? { name: "repo-tests", ok: false, detail: "skipped because config failed to load" }
-      : await checkRepoTests(effectiveConfig, env, gitBinPath, args.testTimeoutMs, runCmd, runRepoTests);
+      : await checkRepoTests(
+          effectiveConfig,
+          args.dataDir,
+          env,
+          gitBinPath,
+          args.testTimeoutMs,
+          runCmd,
+          runRepoTests,
+          deps.pathExists ?? existsSync,
+        );
 
   const omegaCheck = checkOmegaHomeWritable(env, deps.homeDir);
   const diskCheck = checkDiskSpace(args.dataDir, args.minFreeBytes, deps.freeBytesAt);

@@ -1,5 +1,6 @@
-import { existsSync, mkdirSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { gitBin } from "../git-bin.js";
 import { runInGroup } from "../tirion/process-group.js";
 import { tirionEnv } from "../tirion/runner.js";
@@ -66,6 +67,141 @@ export async function git(cwd: string, args: readonly string[], context?: GitCon
   return result.stdout.trim();
 }
 
+export interface InstallSpec {
+  readonly command: string;
+  readonly timeoutMs: number;
+}
+
+const LOCKFILES = ["yarn.lock", "package-lock.json", "pnpm-lock.yaml"] as const;
+
+/** SHA-256 of the repo's lockfile (first matching of yarn.lock, package-lock.json, pnpm-lock.yaml). */
+export function lockfileHash(dir: string): string | undefined {
+  for (const name of LOCKFILES) {
+    const full = join(dir, name);
+    if (existsSync(full)) {
+      return `${name}:${createHash("sha256").update(readFileSync(full)).digest("hex")}`;
+    }
+  }
+  return undefined;
+}
+
+async function resolveGitDir(worktree: string): Promise<string> {
+  const raw = await git(worktree, ["rev-parse", "--git-dir"]);
+  return isAbsolute(raw) ? raw : resolve(worktree, raw);
+}
+
+function readInstallMarker(markerPath: string): { lockHash?: string; command?: string } | undefined {
+  if (!existsSync(markerPath)) return undefined;
+  try {
+    return JSON.parse(readFileSync(markerPath, "utf8")) as { lockHash?: string; command?: string };
+  } catch {
+    return undefined;
+  }
+}
+
+function writeInstallMarker(markerPath: string, lockHash: string | undefined, command: string): void {
+  mkdirSync(dirname(markerPath), { recursive: true });
+  writeFileSync(markerPath, JSON.stringify({ lockHash: lockHash ?? null, command }));
+}
+
+async function runInstallCommand(
+  cwd: string,
+  command: string,
+  timeoutMs: number,
+  extraEnv: Record<string, string> = {},
+): Promise<void> {
+  const result = await runCommand("/bin/sh", ["-c", command], {
+    cwd,
+    env: { ...tirionEnv(process.env), ...extraEnv },
+    timeoutMs,
+  });
+  if (result.code !== 0) {
+    const tail = `${result.stdout}\n${result.stderr}`.trim().slice(-500);
+    throw new Error(`install command failed (exit ${result.code}): ${tail}`);
+  }
+}
+
+/** Returns the current checked-out branch name in `repoDir`. */
+export const currentBranch = (repoDir: string): Promise<string> => git(repoDir, ["rev-parse", "--abbrev-ref", "HEAD"]);
+
+/**
+ * Ensures a prepared base checkout exists at `basePath` on `defaultBranch` with dependencies installed.
+ * Re-runs `install.command` only when `node_modules` is missing or the lockfile changed.
+ */
+export async function ensureBaseCheckout(
+  basePath: string,
+  defaultBranch: string,
+  context: GitContext,
+  install?: InstallSpec,
+): Promise<{ installed: boolean }> {
+  if (!existsSync(join(basePath, ".git"))) {
+    mkdirSync(dirname(basePath), { recursive: true });
+    await git(dirname(basePath), ["clone", "--quiet", "--branch", defaultBranch, context.remoteUrl, basePath], context);
+  } else {
+    await git(basePath, ["fetch", "--quiet", "origin", `+refs/heads/${defaultBranch}:refs/remotes/origin/${defaultBranch}`], context);
+    await git(basePath, ["checkout", "--quiet", "-B", defaultBranch, `origin/${defaultBranch}`]);
+  }
+  if (install === undefined) return { installed: false };
+  const hash = lockfileHash(basePath);
+  const markerPath = join(await resolveGitDir(basePath), "nightshift-install.json");
+  const marker = readInstallMarker(markerPath);
+  if (existsSync(join(basePath, "node_modules")) && marker?.command === install.command && marker.lockHash === (hash ?? null)) {
+    return { installed: false };
+  }
+  await runInstallCommand(basePath, install.command, install.timeoutMs);
+  writeInstallMarker(markerPath, hash, install.command);
+  return { installed: true };
+}
+
+/**
+ * Installs dependencies in `worktreePath`, reusing the base checkout's `.yarn/cache` (and offline
+ * mode when the lockfile matches the base checkout). Skips installing if the worktree's lockfile has
+ * not changed since its last install.
+ */
+export async function ensureWorktreeInstalled(
+  basePath: string,
+  worktreePath: string,
+  install?: InstallSpec,
+): Promise<{ installed: boolean }> {
+  if (install === undefined) return { installed: false };
+  const hash = lockfileHash(worktreePath);
+  const markerPath = join(await resolveGitDir(worktreePath), "nightshift-install.json");
+  const marker = readInstallMarker(markerPath);
+  if (existsSync(join(worktreePath, "node_modules")) && marker?.command === install.command && marker.lockHash === (hash ?? null)) {
+    return { installed: false };
+  }
+  const yarnCache = join(basePath, ".yarn", "cache");
+  const hasYarnCache = existsSync(yarnCache);
+  const sameLockAsBase = hash !== undefined && hash === lockfileHash(basePath);
+  const sharedEnv: Record<string, string> = hasYarnCache ? { YARN_CACHE_FOLDER: yarnCache } : {};
+  if (hasYarnCache && sameLockAsBase) {
+    try {
+      await runInstallCommand(worktreePath, install.command, install.timeoutMs, { ...sharedEnv, YARN_ENABLE_NETWORK: "0" });
+      writeInstallMarker(markerPath, hash, install.command);
+      return { installed: true };
+    } catch {
+      // Fall back to allowing network if the shared cache missed an entry.
+    }
+  }
+  await runInstallCommand(worktreePath, install.command, install.timeoutMs, sharedEnv);
+  writeInstallMarker(markerPath, hash, install.command);
+  return { installed: true };
+}
+
+/** File paths changed on HEAD relative to `baseRef`. */
+export async function changedFilesBetween(worktree: string, baseRef: string): Promise<string[]> {
+  let out: string;
+  try {
+    out = await git(worktree, ["diff", "--name-only", `${baseRef}...HEAD`]);
+  } catch {
+    out = await git(worktree, ["diff", "--name-only", `${baseRef}..HEAD`]);
+  }
+  return out
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line !== "");
+}
+
 /** A clone of the fork with `origin/<defaultBranch>` fetched, created on first use. */
 export async function ensureClone(clonePath: string, defaultBranch: string, context: GitContext): Promise<void> {
   if (!existsSync(join(clonePath, ".git"))) {
@@ -129,6 +265,7 @@ export interface TestRun {
   /** The last part of stdout and stderr, for a repair prompt. */
   readonly outputTail: string;
   readonly durationMs: number;
+  readonly failedCommand?: string;
 }
 
 /** Runs the repo's test command with `/bin/sh -c` in the worktree, without our service tokens. */
@@ -136,5 +273,36 @@ export async function runTests(worktree: string, command: string, timeoutMs: num
   const started = Date.now();
   const result = await runCommand("/bin/sh", ["-c", command], { cwd: worktree, env: tirionEnv(process.env), timeoutMs });
   const output = `${result.stdout}${result.stderr === "" ? "" : `\n${result.stderr}`}`;
-  return { passed: result.code === 0, exitCode: result.code, outputTail: output.slice(-4000), durationMs: Date.now() - started };
+  const passed = result.code === 0;
+  return {
+    passed,
+    exitCode: result.code,
+    outputTail: output.slice(-4000),
+    durationMs: Date.now() - started,
+    ...(passed ? {} : { failedCommand: command }),
+  };
+}
+
+/** Runs a sequence of test/typecheck commands, stopping at the first failure. */
+export async function runTestCommands(
+  worktree: string,
+  commands: readonly { readonly command: string; readonly timeoutMs: number }[],
+): Promise<TestRun> {
+  let totalMs = 0;
+  let lastTail = "";
+  for (const item of commands) {
+    const run = await runTests(worktree, item.command, item.timeoutMs);
+    totalMs += run.durationMs;
+    lastTail = run.outputTail;
+    if (!run.passed) {
+      return {
+        passed: false,
+        exitCode: run.exitCode,
+        outputTail: run.outputTail,
+        durationMs: totalMs,
+        failedCommand: item.command,
+      };
+    }
+  }
+  return { passed: true, exitCode: 0, outputTail: lastTail, durationMs: totalMs };
 }
