@@ -127,6 +127,8 @@ export async function runWorker(
     if (args.sweep !== undefined) {
       for (const repo of sweepTargets(config, args.sweep)) submit(sweepJob(repo, budget.night), `sonar sweep of ${repo} for ${budget.night}`);
     }
+    const queuedAtStart = queue.list().filter((item) => item.state === "queued").length;
+    log(`queued at start: ${queuedAtStart} job(s) queued (${queue.list().length} total in queue)`);
     const gatekeeper: GatekeeperDeps = {
       config,
       dataDir: args.dataDir,
@@ -156,6 +158,7 @@ export async function runWorker(
     const outcomes: ProcessOutcome[] = [];
     await runDurably({
       dataDir: args.dataDir,
+      ...(args.runStorePath === undefined ? {} : { runStorePath: args.runStorePath }),
       log,
       metadata: { night: budget.night },
       work: async () => {

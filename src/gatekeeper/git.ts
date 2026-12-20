@@ -45,9 +45,12 @@ export function gitAuthEnv(remoteUrl: string, token: string | undefined): Record
   };
 }
 
+export const DEFAULT_GIT_TIMEOUT_MS = 5 * 60_000;
+
 export interface GitContext {
   readonly remoteUrl: string;
   readonly token?: string | undefined;
+  readonly timeoutMs?: number;
 }
 
 const IDENTITY = ["-c", "user.name=nightshift", "-c", "user.email=nightshift@users.noreply.github.com"];
@@ -55,7 +58,10 @@ const IDENTITY = ["-c", "user.name=nightshift", "-c", "user.email=nightshift@use
 /** Runs git in `cwd`; throws with git's stderr (the token never appears: it is in the environment). */
 export async function git(cwd: string, args: readonly string[], context?: GitContext): Promise<string> {
   const env = { ...tirionEnv(process.env), GIT_TERMINAL_PROMPT: "0", ...(context ? gitAuthEnv(context.remoteUrl, context.token) : {}) };
-  const result = await runCommand(gitBin(), ["-C", cwd, ...args], { env });
+  const result = await runCommand(gitBin(), ["-C", cwd, ...args], {
+    env,
+    timeoutMs: context?.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS,
+  });
   if (result.code !== 0) throw new Error(`git ${args[0] ?? ""} failed (exit ${result.code}): ${result.stderr.trim().slice(0, 500)}`);
   return result.stdout.trim();
 }

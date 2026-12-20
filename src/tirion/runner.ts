@@ -7,6 +7,10 @@ import {
   type SubagentSessionStore,
 } from "@future-agi/omega-core";
 import { runInGroup, type GroupRun } from "./process-group.js";
+import { TIRION_DEFAULTS } from "./result.js";
+
+/** Backstop timeout when a caller does not specify `timeoutMs` (Tirion default + 60s grace). */
+export const DEFAULT_TIRION_TIMEOUT_MS = (TIRION_DEFAULTS.timeoutSec + 60) * 1000;
 
 /** One headless Tirion process. */
 export interface TirionInvocation {
@@ -108,7 +112,7 @@ export function omegaTirionRunner(options: OmegaRunnerOptions): TirionRunner {
         runtime: "code-agent",
         command: invocation.bin,
         args: [...invocation.args],
-        ...(invocation.timeoutMs === undefined ? {} : { timeoutMs: invocation.timeoutMs }),
+        timeoutMs: invocation.timeoutMs ?? DEFAULT_TIRION_TIMEOUT_MS,
       },
       sandbox: processGroupSandbox(invocation.pidFile, (run) => void (exit = run)),
       // stdin is ignored: the prompt goes in `--prompt @file`

@@ -68,8 +68,8 @@ export const DEFAULT_CONFIG: NightshiftConfig = {
   },
   limits: { maxWaitMs: 120 * MINUTE_MS, defaultWaitMs: 15 * MINUTE_MS },
   repos: [],
-  sonarFix: { topIssues: 5, maxRepairRounds: 2 },
-  budget: { maxTirionRunsPerNight: 20 },
+  sonarFix: { topIssues: 25, maxRepairRounds: 2 },
+  budget: { maxTirionRunsPerNight: 80 },
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>

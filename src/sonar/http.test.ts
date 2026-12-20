@@ -36,20 +36,32 @@ describe("errorDetail", () => {
 });
 
 describe("createSonarHttp", () => {
-  it("sends the bearer token and the abort signal, and parses JSON", async () => {
+  it("sends the bearer token and a timeout abort signal (combined with caller signal), and parses JSON", async () => {
     const seen: Parameters<SonarFetch>[] = [];
-    const signal = new AbortController().signal;
+    const controller = new AbortController();
     const http = createSonarHttp(
       config,
       async (url, init) => {
         seen.push([url, init]);
         return { status: 200, ok: true, text: async () => '{"a":1}' };
       },
-      signal,
+      controller.signal,
     );
     expect(await http.get("api/x", { q: "y" })).toEqual({ a: 1 });
     expect(seen[0]?.[0]).toBe("https://sonarcloud.io/api/x?q=y");
-    expect(seen[0]?.[1]).toEqual({ headers: { Authorization: "Bearer secret-token", Accept: "application/json" }, signal });
+    expect(seen[0]?.[1].headers).toEqual({ Authorization: "Bearer secret-token", Accept: "application/json" });
+    expect(seen[0]?.[1].signal).toBeInstanceOf(AbortSignal);
+    expect(seen[0]?.[1].signal?.aborted).toBe(false);
+    controller.abort();
+    expect(seen[0]?.[1].signal?.aborted).toBe(true);
+
+    const defaultSignals: (AbortSignal | undefined)[] = [];
+    const defaultHttp = createSonarHttp(config, async (_url, init) => {
+      defaultSignals.push(init.signal);
+      return { status: 200, ok: true, text: async () => '{"ok":true}' };
+    });
+    await defaultHttp.get("api/ping");
+    expect(defaultSignals[0]).toBeInstanceOf(AbortSignal);
   });
 
   it("rejects a 2xx body that is not JSON", async () => {

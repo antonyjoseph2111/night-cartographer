@@ -48,6 +48,15 @@ describe("omegaTirionRunner", () => {
     expect(session).toMatchObject({ id: result.omegaSessionId, supervisorId: "nightshift-test", status: "succeeded", task: "say hi" });
   });
 
+  it("applies a default timeout when timeoutMs is omitted", async () => {
+    const store = new InMemorySubagentSessionStore();
+    const run = omegaTirionRunner({ supervisorId: "nightshift-test-default-timeout", store });
+    const result = await run({ bin: "/bin/sh", args: ["-c", "echo ok"], pidFile: join(tempDir(), "p.pid"), task: "say ok" });
+    expect(result).toMatchObject({ exitCode: 0, stdout: "ok\n" });
+    const [session] = await store.list();
+    expect(session?.status).toBe("succeeded");
+  });
+
   it("throws when the program cannot start", async () => {
     const run = omegaTirionRunner({ supervisorId: "nightshift-test-2" });
     await expect(run({ bin: "/no/such/tirion", args: [], pidFile: join(tempDir(), "p.pid"), task: "t" })).rejects.toThrow("tirion did not start");

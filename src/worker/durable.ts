@@ -1,5 +1,5 @@
-import { appendFileSync } from "node:fs";
-import { join } from "node:path";
+import { appendFileSync, mkdirSync } from "node:fs";
+import { dirname, join } from "node:path";
 import {
   DurableRunController,
   DurableRunWorker,
@@ -25,9 +25,18 @@ export const DEFAULT_RECOVER_STALE_AFTER_MS = 30 * 60_000;
 
 export const durableRunsPath = (dataDir: string): string => join(dataDir, "durable-runs.json");
 
-/** Appends Omega's `run.*` trace events to a JSONL file in the data dir. */
-export function jsonlTraceSink(path: string): TraceSink {
-  return { record: (event) => appendFileSync(path, `${JSON.stringify(event)}\n`) };
+/** Appends Omega's `run.*` trace events to one or more JSONL files. */
+export function jsonlTraceSink(...paths: readonly string[]): TraceSink {
+  const unique = [...new Set(paths)];
+  return {
+    record: (event) => {
+      const line = `${JSON.stringify(event)}\n`;
+      for (const path of unique) {
+        mkdirSync(dirname(path), { recursive: true });
+        appendFileSync(path, line);
+      }
+    },
+  };
 }
 
 const isLive = (record: DurableRunRecord): boolean => record.status === "queued" || record.status === "running";
@@ -67,6 +76,8 @@ function runOutput(agent: AgentSpec, sessionId: string, content: string): RunOut
 
 export interface DurableWorkerRunOptions<T> {
   readonly dataDir: string;
+  /** Optional Omega durable run store path (defaults to `<dataDir>/durable-runs.json`). */
+  readonly runStorePath?: string;
   /** What the run does: drain the job queue. Its return value is handed back from `runDurably`. */
   readonly work: () => Promise<T>;
   /** One line describing the result, stored as the run's output. */
@@ -86,7 +97,11 @@ export interface DurableWorkerRunOptions<T> {
  */
 export async function runDurably<T>(options: DurableWorkerRunOptions<T>): Promise<{ result: T | undefined; runs: readonly DurableRunRecord[] }> {
   const log = options.log ?? (() => undefined);
-  const store = new FileDurableRunStore(durableRunsPath(options.dataDir));
+  const storePath = options.runStorePath ?? durableRunsPath(options.dataDir);
+  const store = new FileDurableRunStore(storePath);
+  const tracePaths = [join(options.dataDir, "omega-trace.jsonl")];
+  const storeDir = dirname(storePath);
+  if (storeDir !== options.dataDir) tracePaths.push(join(storeDir, "omega-trace.jsonl"));
   const onRun = options.onRun ?? (() => undefined);
   for (const id of await recoverOrphanedRuns(store)) {
     log(`recovered stale durable run ${id}`);
@@ -99,7 +114,7 @@ export async function runDurably<T>(options: DurableWorkerRunOptions<T>): Promis
       return runOutput(agent, input.sessionId ?? "", options.summarize(result));
     },
   } as unknown as OmegaRuntime;
-  const controller = new DurableRunController({ runtime, store, trace: jsonlTraceSink(join(options.dataDir, "omega-trace.jsonl")) });
+  const controller = new DurableRunController({ runtime, store, trace: jsonlTraceSink(...tracePaths) });
   const submitted = await controller.submitIfAbsent(WORKER_AGENT, { input: "drain the nightshift job queue" }, (records) => records.some((record) => isLive(record)), {
     reason: "worker started",
     ...(options.metadata === undefined ? {} : { metadata: options.metadata }),

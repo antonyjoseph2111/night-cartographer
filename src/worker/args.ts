@@ -19,11 +19,13 @@ export interface WorkerArgs {
   readonly sweep?: string;
   /** Write the morning report (and post it to Discord when configured) once the queue is drained. */
   readonly report?: boolean;
+  /** Omega durable run store path (defaults to `<data>/durable-runs.json`). */
+  readonly runStorePath?: string;
 }
 
 export function parseWorkerArgs(argv: readonly string[]): WorkerArgs {
   const flags = parseFlags(argv, {
-    values: ["data", "log", "step-ms", "poll-ms", "demo-job", "job", "config", "tirion-bin", "sweep"],
+    values: ["data", "log", "step-ms", "poll-ms", "demo-job", "job", "config", "tirion-bin", "sweep", "run-store"],
     switches: ["exit-when-idle", "report"],
   });
   const dataDir = requireFlag(flags, "data");
@@ -31,6 +33,7 @@ export function parseWorkerArgs(argv: readonly string[]): WorkerArgs {
   const jobFile = flags.values.get("job");
   const tirionBin = flags.values.get("tirion-bin");
   const sweep = flags.values.get("sweep");
+  const runStorePath = flags.values.get("run-store");
   return {
     dataDir,
     logPath: flags.values.get("log") ?? defaultEffectLogPath(dataDir),
@@ -43,5 +46,6 @@ export function parseWorkerArgs(argv: readonly string[]): WorkerArgs {
     ...(tirionBin === undefined ? {} : { tirionBin }),
     ...(sweep === undefined ? {} : { sweep }),
     ...(flags.switches.has("report") ? { report: true } : {}),
+    ...(runStorePath === undefined ? {} : { runStorePath }),
   };
 }

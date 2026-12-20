@@ -5,6 +5,9 @@
   "license": "MIT",
   "private": true,
   "type": "module",
+  "bin": {
+    "nightshift": "dist/cli.js"
+  },
   "engines": {
     "node": ">=22"
   },
@@ -13,6 +16,9 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
+    "preflight": "node dist/preflight.js",
+    "worker": "node dist/worker.js",
+    "verify-log": "node dist/verify-log.js",
     "report": "node dist/report.js"
   },
   "devDependencies": {

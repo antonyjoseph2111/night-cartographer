@@ -8,12 +8,16 @@ import { pidFilePath } from "../tirion/process-group.js";
 import { TIRION_DEFAULTS, buildTirionArgs, decideTirionOutcome } from "../tirion/result.js";
 import type { TirionRunner } from "../tirion/runner.js";
 import { nightFacts, type NightFacts } from "./facts.js";
+import { toMorningReportJson, type MorningReportJson } from "./json.js";
 import { renderReport, type MorningReport } from "./render.js";
 
 export const reportPath = (dataDir: string, date: string): string => join(dataDir, "reports", `morning-${date}.md`);
+export const reportJsonPath = (dataDir: string, date: string): string => join(dataDir, "reports", `morning-${date}.json`);
 
 /** Discord refuses messages longer than this. */
 export const DISCORD_LIMIT = 2000;
+/** Default HTTP timeout for Discord webhook posts. */
+export const DEFAULT_DISCORD_TIMEOUT_MS = 15_000;
 
 /** The main report cut to fit one Discord message, saying so when it had to cut. */
 export function discordMessage(main: string, file: string): string {
@@ -26,21 +30,35 @@ export function discordMessage(main: string, file: string): string {
 
 export type PostFetch = (
   url: string,
-  init: { readonly method: string; readonly headers: Record<string, string>; readonly body: string },
+  init: {
+    readonly method: string;
+    readonly headers: Record<string, string>;
+    readonly body: string;
+    readonly signal?: AbortSignal;
+  },
 ) => Promise<{ readonly ok: boolean; readonly status: number }>;
 
 const realFetch: PostFetch = (url, init) => fetch(url, init);
 
-/** Posts to a Discord webhook. Errors name the status only: the URL is a secret and never shown. */
-export async function postToDiscord(webhookUrl: string, content: string, fetchImpl: PostFetch = realFetch): Promise<void> {
+/** Posts to a Discord webhook with an AbortSignal timeout. Errors name the status only: the URL is a secret and never shown. */
+export async function postToDiscord(
+  webhookUrl: string,
+  content: string,
+  fetchImpl: PostFetch = realFetch,
+  timeoutMs: number = DEFAULT_DISCORD_TIMEOUT_MS,
+): Promise<void> {
   let response: { ok: boolean; status: number };
   try {
     response = await fetchImpl(webhookUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ content, allowed_mentions: { parse: [] } }),
+      signal: AbortSignal.timeout(timeoutMs),
     });
-  } catch {
+  } catch (error) {
+    if (error instanceof Error && error.name === "TimeoutError") {
+      throw new Error(`discord post failed: timed out after ${timeoutMs} ms`);
+    }
     throw new Error("discord post failed: the webhook could not be reached");
   }
   if (!response.ok) throw new Error(`discord post failed: the webhook answered ${response.status}`);
@@ -120,21 +138,31 @@ export interface GenerateOptions {
 
 export interface GeneratedReport extends MorningReport {
   readonly facts: NightFacts;
+  readonly json: MorningReportJson;
   readonly path: string;
+  readonly jsonPath: string;
   readonly posted: boolean;
 }
 
-/** Reads the stored run log, writes the morning report, and posts its main part to Discord when configured. */
+/** Reads the stored run log, writes the morning report (markdown + JSON), and posts its main part to Discord when configured. */
 export async function generateReport(options: GenerateOptions): Promise<GeneratedReport> {
   const log = options.log ?? (() => undefined);
   const { lines, unreadable } = readRunLog(runLogPath(options.dataDir));
   const facts = nightFacts(lines, { unreadable, ...(options.night === undefined ? {} : { night: options.night }) });
   const opener = options.opener === undefined ? undefined : await options.opener(facts);
   const report = renderReport(facts, { timeZone: options.timeZone, now: options.now, ...(opener === undefined ? {} : { opener }) });
+  const json = toMorningReportJson(facts, {
+    date: report.date,
+    timeZone: options.timeZone,
+    now: options.now,
+    ...(opener === undefined ? {} : { opener }),
+  });
   const path = reportPath(options.dataDir, report.date);
+  const jsonPath = reportJsonPath(options.dataDir, report.date);
   mkdirSync(join(options.dataDir, "reports"), { recursive: true });
   writeFileSync(path, report.markdown);
-  log(`morning report written to ${path}`);
+  writeFileSync(jsonPath, `${JSON.stringify(json, null, 2)}\n`);
+  log(`morning report written to ${path} and ${jsonPath}`);
   let posted = false;
   if (options.discordWebhookUrl) {
     try {
@@ -145,5 +173,5 @@ export async function generateReport(options: GenerateOptions): Promise<Generate
       log(error instanceof Error ? error.message : String(error));
     }
   }
-  return { ...report, facts, path, posted };
+  return { ...report, facts, json, path, jsonPath, posted };
 }
