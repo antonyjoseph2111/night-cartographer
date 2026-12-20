@@ -1,8 +1,9 @@
 import { execFileSync } from "node:child_process";
 import { realpathSync } from "node:fs";
+import { gitBin } from "../git-bin.js";
 
 const git = (worktree: string, args: readonly string[]): string =>
-  execFileSync("git", ["-C", worktree, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  execFileSync(gitBin(), ["-C", worktree, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 
 /**
  * Throws unless `worktree` is the top of a git work tree, so a reset can never reach a parent
