@@ -21,8 +21,22 @@ describe("runWorker", () => {
 
     expect(first).toEqual([{ kind: "done", jobId: "demo-1", compensated: [], replayed: 0 }]);
     expect(second).toEqual([]);
+    expect(messages).toContain("queued at start: 1 job(s) queued (1 total in queue)");
     expect(messages).toContain("demo job demo-1 already submitted (deduped)");
     expect(runCheck({ dataDir, logPath: args.logPath, jobId: "demo-1" }).ok).toBe(true);
+  });
+
+  it("supports --run-store to write into an external Omega run store", async () => {
+    const dataDir = tempDir();
+    const omegaDir = tempDir();
+    const runStore = join(omegaDir, "runs.json");
+    const args = parseWorkerArgs(["--data", dataDir, "--run-store", runStore, "--step-ms", "0", "--demo-job", "demo-ext", "--exit-when-idle"]);
+    const outcomes = await runWorker(args, () => undefined);
+    expect(outcomes).toEqual([{ kind: "done", jobId: "demo-ext", compensated: [], replayed: 0 }]);
+    const { FileDurableRunStore } = await import("@future-agi/omega-core");
+    const runs = await new FileDurableRunStore(runStore).list();
+    expect(runs).toHaveLength(1);
+    expect(runs[0]?.status).toBe("succeeded");
   });
 
   it("submits a job file; a limited tirion job waits in the queue and the check passes", async () => {

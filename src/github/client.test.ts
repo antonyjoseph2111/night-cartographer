@@ -40,6 +40,19 @@ describe("createGitHubClient", () => {
     await expect(client.createPullRequest("a/b", { title: "", head: "", base: "", body: "" })).rejects.toThrow("pull request without a number");
   });
 
+  it("passes an AbortSignal timeout on every request", async () => {
+    const signals: (AbortSignal | undefined)[] = [];
+    const fetch: HttpFetch = async (_url, init) => {
+      signals.push(init.signal);
+      return { status: 200, ok: true, text: async () => "[]" };
+    };
+    const client = createGitHubClient({ token: TOKEN, timeoutMs: 2_000 }, fetch);
+    await client.findOpenPullRequest("a/b", "main");
+    await client.listComments("a/b", 1);
+    expect(signals).toHaveLength(2);
+    expect(signals.every((s) => s instanceof AbortSignal && !s.aborted)).toBe(true);
+  });
+
   it("fills missing PR fields", async () => {
     const fetch: HttpFetch = async () => ({ status: 201, ok: true, text: async () => '{"number": 4}' });
     expect(await createGitHubClient({ token: TOKEN }, fetch).createPullRequest("a/b", { title: "", head: "", base: "", body: "" })).toEqual({

@@ -8,7 +8,8 @@ import { tempDir } from "../test-helpers.js";
 import type { TirionRunner } from "../tirion/runner.js";
 import { parseReportArgs, runReport } from "./cli.js";
 import { nightFacts, parseFixJobId, selectNight } from "./facts.js";
-import { DISCORD_LIMIT, aiOpener, cleanOpener, discordMessage, generateReport, openerFacts, postToDiscord, reportPath, type PostFetch } from "./generate.js";
+import { DISCORD_LIMIT, aiOpener, cleanOpener, discordMessage, generateReport, openerFacts, postToDiscord, reportJsonPath, reportPath, type PostFetch } from "./generate.js";
+import { MORNING_REPORT_SCHEMA } from "./json.js";
 import { MAX_BULLETS, checkTimeZone, formatDuration, renderReport } from "./render.js";
 
 const NOW = Date.parse("2026-12-20T07:30:00Z");
@@ -49,7 +50,13 @@ describe("every sample night", () => {
     expect(bullets(first.main).length).toBeLessThanOrEqual(MAX_BULLETS);
     expect(first.markdown).toContain("\n---\n\n## Details");
     expect(first.path).toBe(reportPath(dataDir, "2026-12-20"));
+    expect(first.jsonPath).toBe(reportJsonPath(dataDir, "2026-12-20"));
     expect(readFileSync(first.path, "utf8")).toBe(first.markdown);
+    expect(again.json.facts).toEqual(first.json.facts);
+    const writtenJson = JSON.parse(readFileSync(first.jsonPath, "utf8")) as Record<string, unknown>;
+    expect(writtenJson).toEqual(again.json);
+    expect(writtenJson["schema"]).toBe(MORNING_REPORT_SCHEMA);
+    expect(writtenJson["date"]).toBe(first.date);
     expect(first.markdown).not.toContain("AI-written)_");
     expect(first.posted).toBe(false);
   });
@@ -104,6 +111,15 @@ describe("a night with a kill and a restart", () => {
       {
         downAt: Date.parse("2026-12-20T01:12:00.000Z"),
         upAt: Date.parse("2026-12-20T01:13:00.000Z"),
+        jobs: [{ jobId: "sonar-fix:shop:AY-1", resumedStep: { step: "test-0", index: 3, count: 14 }, compensated: [], repeated: [] }],
+      },
+    ]);
+    expect(r.json.facts.restarts).toEqual([
+      {
+        downAt: Date.parse("2026-12-20T01:12:00.000Z"),
+        downAtIso: "2026-12-20T01:12:00.000Z",
+        upAt: Date.parse("2026-12-20T01:13:00.000Z"),
+        upAtIso: "2026-12-20T01:13:00.000Z",
         jobs: [{ jobId: "sonar-fix:shop:AY-1", resumedStep: { step: "test-0", index: 3, count: 14 }, compensated: [], repeated: [] }],
       },
     ]);
@@ -312,6 +328,24 @@ describe("Discord", () => {
     );
   });
 
+  it("passes an AbortSignal timeout and reports timeouts without leaking the URL", async () => {
+    let sawSignal = false;
+    await postToDiscord(
+      "https://discord.test/hook/secret",
+      "hi",
+      async (_url, init) => {
+        sawSignal = init.signal instanceof AbortSignal;
+        return { ok: true, status: 204 };
+      },
+      5_000,
+    );
+    expect(sawSignal).toBe(true);
+    const timeoutError = Object.assign(new Error("The operation was aborted due to timeout: https://discord.test/hook/secret"), { name: "TimeoutError" });
+    await expect(postToDiscord("https://discord.test/hook/secret", "x", () => Promise.reject(timeoutError), 250)).rejects.toThrow(
+      /^discord post failed: timed out after 250 ms$/,
+    );
+  });
+
   it("cuts a long report to one Discord message at a line break, and says where the rest is", () => {
     const long = Array.from({ length: 200 }, (_, i) => `- line ${i}`).join("\n");
     const message = discordMessage(long, "/d/reports/morning.md");
@@ -350,6 +384,9 @@ describe("the AI-written opening line", () => {
     expect(await aiOpener(facts, { runner: () => Promise.reject(new Error("no tirion")), model, stateDir: tempDir() })).toBeUndefined();
     const r = await report("good", { opener: async () => undefined });
     expect(r.main).not.toContain("AI-written");
+    expect(r.json.opener).toBeNull();
+    const withJsonOpener = await report("good", { opener: async () => "Two for two!" });
+    expect(withJsonOpener.json.opener).toBe("Two for two!");
     expect(cleanOpener(null)).toBeUndefined();
     expect(cleanOpener("**")).toBeUndefined();
     expect(cleanOpener("x".repeat(300))).toHaveLength(160);

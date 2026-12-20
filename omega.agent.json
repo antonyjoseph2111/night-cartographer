@@ -1,0 +1,6 @@
+{
+  "id": "nightshift-worker",
+  "name": "nightshift worker",
+  "instructions": "Drains the nightshift job queue: sonar sweeps, sonar fixes, and morning reporting.",
+  "model": "none"
+}

@@ -28,10 +28,11 @@ repos: []
 
 # Sonar-fix jobs: how many of a sweep's top issues get a job, and how many repair rounds a job may
 # take after its first fix when tests or the quality gate fail.
+# Sized for an unattended 6+ hour night (targeting ~8h+ of queued work across sweeps, fixes, tests, and PR gate rounds).
 sonar_fix:
-  top_issues: 5
+  top_issues: 25
   max_repair_rounds: 2
 
 # Spend budget: Tirion runs (fixes and repairs) allowed per night. Once reached, no new fix job starts.
 budget:
-  max_tirion_runs_per_night: 20
+  max_tirion_runs_per_night: 80

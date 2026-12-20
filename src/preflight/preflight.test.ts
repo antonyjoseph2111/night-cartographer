@@ -1,0 +1,267 @@
+import { chmodSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import type { NightshiftConfig } from "../config/nightshift.js";
+import { tempDir } from "../test-helpers.js";
+import {
+  DEFAULT_MIN_FREE_BYTES,
+  checkDiskSpace,
+  checkOmegaHomeWritable,
+  checkRequiredEnv,
+  checkTirionProvidersJson,
+  parsePreflightArgs,
+  runPreflight,
+  type PreflightDeps,
+  type PreflightHttpFetch,
+} from "./preflight.js";
+
+const SAMPLE_CONFIG: NightshiftConfig = {
+  models: {
+    agents: {
+      fixer: { profile: "claude-plan", model: "claude-sonnet-5-5" },
+      mapper: { profile: "claude-plan", model: "claude-haiku-5-5" },
+    },
+    fallback: { profile: "google", model: "gemini-flash-latest" },
+  },
+  limits: { maxWaitMs: 7_200_000, defaultWaitMs: 900_000 },
+  repos: [
+    {
+      name: "shop",
+      fork: "acme/shop",
+      sonarProjectKey: "acme_shop",
+      testCommand: "npm test",
+      defaultBranch: "main",
+      cloneUrl: "https://github.com/acme/shop.git",
+    },
+  ],
+  sonarFix: { topIssues: 25, maxRepairRounds: 2 },
+  budget: { maxTirionRunsPerNight: 80 },
+};
+
+const PROVIDERS_JSON = JSON.stringify({
+  schema: 1,
+  command: "providers.list",
+  data: [
+    { name: "claude_code", provider_profile: "claude-plan", configured: true },
+    { name: "google", provider_profile: "google", configured: true },
+  ],
+});
+
+function passingDeps(omegaHome: string): PreflightDeps {
+  return {
+    env: {
+      SONAR_TOKEN: "secret-sonar-token",
+      SONAR_ORGANIZATION: "acme",
+      GITHUB_TOKEN: "secret-gh-token",
+      OMEGA_HOME: omegaHome,
+    },
+    checkGitBin: () => "/usr/bin/git",
+    configExists: () => true,
+    loadConfig: () => SAMPLE_CONFIG,
+    freeBytesAt: () => 20 * 1024 * 1024 * 1024,
+    sonarFetch: async (url) => {
+      const path = new URL(url).pathname.replace(/^\/+/, "");
+      if (path === "api/authentication/validate") return { status: 200, ok: true, text: async () => '{"valid":true}' };
+      if (path === "api/issues/search") return { status: 200, ok: true, text: async () => '{"total":0,"issues":[]}' };
+      return { status: 404, ok: false, text: async () => "" };
+    },
+    githubFetch: async (url) => {
+      const path = new URL(url).pathname;
+      if (path === "/repos/acme/shop") {
+        return {
+          status: 200,
+          ok: true,
+          headers: { get: (h) => (h === "x-oauth-scopes" ? "repo" : null) },
+          text: async () => JSON.stringify({ archived: false, private: false, permissions: { push: true } }),
+        };
+      }
+      if (path === "/repos/acme/shop/pulls") {
+        return { status: 200, ok: true, text: async () => "[]" };
+      }
+      return { status: 404, ok: false, text: async () => '{"message":"Not Found"}' };
+    },
+    runCmd: async (bin, args) => {
+      if (args[0] === "providers") return { code: 0, stdout: PROVIDERS_JSON, stderr: "" };
+      if (args[0] === "ls-remote") return { code: 0, stdout: "abc refs/heads/main\n", stderr: "" };
+      if (args[0] === "clone") {
+        const dest = args.at(-1) ?? "";
+        mkdirSync(dest, { recursive: true });
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      throw new Error(`unexpected cmd: ${bin} ${args.join(" ")}`);
+    },
+    runRepoTests: async () => ({ passed: true, exitCode: 0, outputTail: "ok", durationMs: 10 }),
+  };
+}
+
+describe("parsePreflightArgs", () => {
+  it("uses defaults and parses flags", () => {
+    expect(parsePreflightArgs([])).toEqual({
+      configPath: "nightshift.yaml",
+      dataDir: ".",
+      minFreeBytes: DEFAULT_MIN_FREE_BYTES,
+      testTimeoutMs: 15 * 60_000,
+      tirionBin: "tirion",
+    });
+    expect(parsePreflightArgs(["--config", "c.yaml", "--data", "d", "--min-free-gb", "5", "--test-timeout-ms", "1000", "--tirion-bin", "/t"])).toEqual({
+      configPath: "c.yaml",
+      dataDir: "d",
+      minFreeBytes: 5 * 1024 * 1024 * 1024,
+      testTimeoutMs: 1000,
+      tirionBin: "/t",
+    });
+    expect(() => parsePreflightArgs(["--min-free-gb", "-1"])).toThrow("--min-free-gb");
+    expect(() => parsePreflightArgs(["--test-timeout-ms", "0"])).toThrow("--test-timeout-ms");
+  });
+});
+
+describe("checkRequiredEnv", () => {
+  it("checks required vars without ever printing values", () => {
+    const ok = checkRequiredEnv(
+      { SONAR_TOKEN: "tok123", SONAR_ORGANIZATION: "org", GITHUB_TOKEN: "ghp_secret", NIGHTSHIFT_TZ: "UTC" },
+      () => "/usr/bin/git",
+    );
+    expect(ok.ok).toBe(true);
+    expect(ok.detail).not.toContain("tok123");
+    expect(ok.detail).not.toContain("ghp_secret");
+
+    const bad = checkRequiredEnv({ SONAR_HOST_URL: "ftp://bad", NIGHTSHIFT_TZ: "Mars/Nope" }, () => {
+      throw new Error("git missing");
+    });
+    expect(bad.ok).toBe(false);
+    expect(bad.detail).toContain("SONAR_TOKEN, SONAR_ORGANIZATION, GITHUB_TOKEN");
+    expect(bad.detail).toContain("SONAR_HOST_URL");
+    expect(bad.detail).toContain("unknown time zone");
+    expect(bad.detail).toContain("git missing");
+  });
+});
+
+describe("checkTirionProvidersJson", () => {
+  it("passes when every configured model profile is configured, fails otherwise", () => {
+    expect(checkTirionProvidersJson(SAMPLE_CONFIG, PROVIDERS_JSON).ok).toBe(true);
+    const missingGoogle = JSON.stringify({ data: [{ provider_profile: "claude-plan", configured: true }, { provider_profile: "google", configured: false }] });
+    const res = checkTirionProvidersJson(SAMPLE_CONFIG, missingGoogle);
+    expect(res.ok).toBe(false);
+    expect(res.detail).toContain("fallback (google/gemini-flash-latest)");
+    expect(checkTirionProvidersJson(SAMPLE_CONFIG, "not json").ok).toBe(false);
+    expect(checkTirionProvidersJson(SAMPLE_CONFIG, "{}").ok).toBe(false);
+  });
+});
+
+describe("checkOmegaHomeWritable and checkDiskSpace", () => {
+  it("verifies OMEGA_HOME writability without leaving probe files behind", () => {
+    const dir = tempDir();
+    const res = checkOmegaHomeWritable({ OMEGA_HOME: dir });
+    expect(res.ok).toBe(true);
+    expect(readdirSync(dir)).toEqual([]);
+
+    const missingSub = join(dir, "nested", "omega");
+    expect(checkOmegaHomeWritable({ OMEGA_HOME: missingSub }).ok).toBe(true);
+
+    const fileInstead = join(dir, "file");
+    writeFileSync(fileInstead, "x");
+    expect(checkOmegaHomeWritable({ OMEGA_HOME: fileInstead }).ok).toBe(false);
+
+    const readOnlyDir = join(dir, "ro");
+    mkdirSync(readOnlyDir);
+    chmodSync(readOnlyDir, 0o555);
+    try {
+      const probe = checkOmegaHomeWritable({ OMEGA_HOME: readOnlyDir });
+      // root can bypass chmod 0555, non-root fails
+      if (process.getuid?.() !== 0) expect(probe.ok).toBe(false);
+    } finally {
+      chmodSync(readOnlyDir, 0o755);
+    }
+  });
+
+  it("checks free disk space against threshold", () => {
+    expect(checkDiskSpace(".", 1024, () => 4096).ok).toBe(true);
+    const low = checkDiskSpace(".", 10 * 1024 ** 3, () => 1024 ** 3);
+    expect(low.ok).toBe(false);
+    expect(low.detail).toContain("only 1.00 GiB free");
+  });
+});
+
+describe("runPreflight", () => {
+  it("passes when every check succeeds and never leaks secrets", async () => {
+    const omegaHome = tempDir();
+    const result = await runPreflight(parsePreflightArgs([]), passingDeps(omegaHome));
+    expect(result.ok).toBe(true);
+    expect(result.checks.every((c) => c.ok)).toBe(true);
+    expect(result.report).toContain("PREFLIGHT PASS");
+    expect(result.report).not.toContain("secret-sonar-token");
+    expect(result.report).not.toContain("secret-gh-token");
+  });
+
+  it("fails on empty repos, bad Sonar, missing GitHub push/scope, failing repo tests, or missing config", async () => {
+    const omegaHome = tempDir();
+    const base = passingDeps(omegaHome);
+
+    const missingCfg = await runPreflight(parsePreflightArgs([]), { ...base, configExists: () => false });
+    expect(missingCfg.ok).toBe(false);
+    expect(missingCfg.checks.find((c) => c.name === "config")?.ok).toBe(false);
+
+    const emptyRepos = await runPreflight(parsePreflightArgs([]), { ...base, loadConfig: () => ({ ...SAMPLE_CONFIG, repos: [] }) });
+    expect(emptyRepos.ok).toBe(false);
+    expect(emptyRepos.checks.find((c) => c.name === "config")?.detail).toContain("no repos configured");
+
+    const badSonar = await runPreflight(parsePreflightArgs([]), {
+      ...base,
+      sonarFetch: async () => ({ status: 403, ok: false, text: async () => '{"errors":[{"msg":"Forbidden"}]}' }),
+    });
+    expect(badSonar.ok).toBe(false);
+    expect(badSonar.checks.find((c) => c.name === "sonar")?.detail).toContain("403");
+
+    const noPushGithub: PreflightHttpFetch = async (url) => {
+      if (url.endsWith("/repos/acme/shop")) {
+        return {
+          status: 200,
+          ok: true,
+          headers: { get: () => "read:user" },
+          text: async () => JSON.stringify({ archived: false, private: true, permissions: { push: false } }),
+        };
+      }
+      return { status: 200, ok: true, text: async () => "[]" };
+    };
+    const badGh = await runPreflight(parsePreflightArgs([]), { ...base, githubFetch: noPushGithub });
+    expect(badGh.ok).toBe(false);
+    expect(badGh.checks.find((c) => c.name === "github")?.detail).toContain("push permission");
+
+    const badScopeGh: PreflightHttpFetch = async (url) => {
+      if (url.endsWith("/repos/acme/shop")) {
+        return {
+          status: 200,
+          ok: true,
+          headers: { get: () => "read:user" },
+          text: async () => JSON.stringify({ archived: false, private: true, permissions: { push: true } }),
+        };
+      }
+      return { status: 200, ok: true, text: async () => "[]" };
+    };
+    const badScope = await runPreflight(parsePreflightArgs([]), { ...base, githubFetch: badScopeGh });
+    expect(badScope.ok).toBe(false);
+    expect(badScope.checks.find((c) => c.name === "github")?.detail).toContain("lack repo access");
+
+    const failingTests = await runPreflight(parsePreflightArgs([]), {
+      ...base,
+      runRepoTests: async () => ({ passed: false, exitCode: 1, outputTail: "FAIL", durationMs: 5 }),
+    });
+    expect(failingTests.ok).toBe(false);
+    expect(failingTests.checks.find((c) => c.name === "repo-tests")?.detail).toContain("exited 1");
+
+    const badTirion = await runPreflight(parsePreflightArgs([]), {
+      ...base,
+      runCmd: async (bin, args) => {
+        if (args[0] === "providers") return { code: 1, stdout: "", stderr: "tirion err" };
+        if (args[0] === "ls-remote") return { code: 2, stdout: "", stderr: "secret-gh-token auth failed" };
+        if (args[0] === "clone") return { code: 128, stdout: "", stderr: "clone failed" };
+        return base.runCmd!(bin, args);
+      },
+    });
+    expect(badTirion.ok).toBe(false);
+    expect(badTirion.checks.find((c) => c.name === "tirion-profiles")?.detail).toContain("tirion err");
+    expect(badTirion.checks.find((c) => c.name === "github")?.detail).toContain("git ls-remote failed");
+    expect(badTirion.checks.find((c) => c.name === "github")?.detail).not.toContain("secret-gh-token");
+    expect(badTirion.checks.find((c) => c.name === "repo-tests")?.detail).toContain("fresh clone of main failed");
+  });
+});

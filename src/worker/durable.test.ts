@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { FileDurableRunStore } from "@future-agi/omega-core";
 import { tempDir } from "../test-helpers.js";
@@ -42,5 +43,19 @@ describe("runDurably", () => {
     await expect(
       runDurably({ dataDir, work: () => Promise.reject(new Error("queue broke")), summarize: String }),
     ).rejects.toThrow(/durable run .* failed: .*queue broke/);
+  });
+
+  it("writes runs and trace events to an external runStorePath when given, matching omega.agent.json", async () => {
+    const dataDir = tempDir();
+    const omegaDir = tempDir();
+    const runStorePath = join(omegaDir, "runs.json");
+    const agentSpec = JSON.parse(readFileSync(fileURLToPath(new URL("../../omega.agent.json", import.meta.url)), "utf8")) as { id: string };
+    expect(agentSpec.id).toBe(WORKER_AGENT.id);
+
+    const { runs } = await runDurably({ dataDir, runStorePath, work: async () => "ok", summarize: String });
+    expect(runs).toHaveLength(1);
+    expect(await new FileDurableRunStore(runStorePath).list()).toHaveLength(1);
+    expect(readFileSync(join(omegaDir, "omega-trace.jsonl"), "utf8")).toContain("run.");
+    expect(readFileSync(join(dataDir, "omega-trace.jsonl"), "utf8")).toContain("run.");
   });
 });

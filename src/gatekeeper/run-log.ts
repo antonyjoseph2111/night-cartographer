@@ -1,7 +1,14 @@
+import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { JsonObject, JsonValue } from "@future-agi/omega-core";
 import { StepParked, type SagaStep } from "../saga/saga.js";
+
+/** Prev-hash value carried by the very first line of a hash-chained run log. */
+export const GENESIS_HASH = "0".repeat(64);
+/** Minimum run span required by default when verifying an overnight run log (6 hours). */
+export const MIN_RUN_DURATION_MS = 6 * 3_600_000;
+const HEX_64 = /^[0-9a-f]{64}$/;
 
 /** One line of the run log: what a step of a job did. */
 export interface RunLogEvent {
@@ -64,6 +71,61 @@ export type WorkerLogEvent =
     };
 
 export type RunLogLine = RunLogEvent | WorkerLogEvent;
+
+export type ChainedRunLogLine = RunLogLine & {
+  readonly prevHash?: string;
+  readonly hash?: string;
+};
+
+/** Deterministic JSON encoding with sorted object keys (omitting undefined properties). */
+export function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((item) => (item === undefined ? "null" : canonicalJson(item))).join(",")}]`;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record)
+    .filter((k) => record[k] !== undefined)
+    .sort((a, b) => a.localeCompare(b));
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(record[k])}`).join(",")}}`;
+}
+
+function stripChainFields(event: Record<string, unknown>): Record<string, unknown> {
+  const rest: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(event)) {
+    if (key !== "prevHash" && key !== "hash" && value !== undefined) rest[key] = value;
+  }
+  return rest;
+}
+
+/** SHA-256 hex digest of `{ ...eventWithoutChainFields, prevHash }` in canonical key order. */
+export function computeRunLogHash(event: Record<string, unknown>, prevHash: string): string {
+  const payload = canonicalJson({ ...stripChainFields(event), prevHash });
+  return createHash("sha256").update(payload).digest("hex");
+}
+
+function sha256Text(text: string): string {
+  return createHash("sha256").update(text).digest("hex");
+}
+
+/** Hash of the last non-empty line in `path`, or `GENESIS_HASH` when the log is new/empty. */
+export function lastRunLogHash(path: string): string {
+  if (!existsSync(path)) return GENESIS_HASH;
+  const lines = readFileSync(path, "utf8")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line !== "");
+  const last = lines.at(-1);
+  if (last === undefined) return GENESIS_HASH;
+  try {
+    const parsed: unknown = JSON.parse(last);
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      const hash = (parsed as Record<string, unknown>)["hash"];
+      if (typeof hash === "string" && HEX_64.test(hash)) return hash;
+    }
+  } catch {
+    // Torn or unparseable last line: chain from its raw bytes rather than failing new writes.
+  }
+  return sha256Text(last);
+}
 
 const isObject = (value: unknown): value is JsonObject => typeof value === "object" && value !== null && !Array.isArray(value);
 
@@ -156,7 +218,107 @@ export function runLogEvent(record: StepRecord): RunLogEvent {
 
 export function appendRunLog(path: string, event: RunLogLine): void {
   mkdirSync(dirname(path), { recursive: true });
-  appendFileSync(path, `${JSON.stringify(event)}\n`);
+  const prevHash = lastRunLogHash(path);
+  const body = stripChainFields(event as unknown as Record<string, unknown>);
+  const hash = computeRunLogHash(body, prevHash);
+  appendFileSync(path, `${JSON.stringify({ ...body, prevHash, hash })}\n`);
+}
+
+export interface RunLogChainVerification {
+  readonly ok: boolean;
+  readonly lines: number;
+  readonly firstAt: number | undefined;
+  readonly lastAt: number | undefined;
+  readonly durationMs: number;
+  readonly durableRunIds: readonly string[];
+  readonly problems: readonly string[];
+}
+
+/** Verifies every line's SHA-256 hash chain (`prevHash` -> `hash`) and minimum first-to-last duration. */
+export function verifyRunLogChain(path: string, options: { readonly minDurationMs?: number } = {}): RunLogChainVerification {
+  const minDurationMs = options.minDurationMs ?? MIN_RUN_DURATION_MS;
+  if (!existsSync(path)) {
+    return { ok: false, lines: 0, firstAt: undefined, lastAt: undefined, durationMs: 0, durableRunIds: [], problems: [`missing run log: ${path}`] };
+  }
+  const rawLines = readFileSync(path, "utf8")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line !== "");
+  if (rawLines.length === 0) {
+    return { ok: false, lines: 0, firstAt: undefined, lastAt: undefined, durationMs: 0, durableRunIds: [], problems: [`run log is empty: ${path}`] };
+  }
+  const problems: string[] = [];
+  const durableRunIds = new Set<string>();
+  let expectedPrev = GENESIS_HASH;
+  let firstAt: number | undefined;
+  let lastAt: number | undefined;
+
+  for (let i = 0; i < rawLines.length; i++) {
+    const lineNum = i + 1;
+    const raw = rawLines[i] ?? "";
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      problems.push(`line ${lineNum}: invalid JSON`);
+      expectedPrev = sha256Text(raw);
+      continue;
+    }
+    if (!isObject(parsed)) {
+      problems.push(`line ${lineNum}: expected JSON object`);
+      expectedPrev = sha256Text(raw);
+      continue;
+    }
+    const atRaw = parsed["at"];
+    const atMs = typeof atRaw === "string" ? Date.parse(atRaw) : Number.NaN;
+    if (!Number.isFinite(atMs)) {
+      problems.push(`line ${lineNum}: missing or invalid 'at' timestamp`);
+    } else {
+      firstAt ??= atMs;
+      lastAt = atMs;
+    }
+    if (parsed["kind"] === "durable-run" && typeof parsed["runId"] === "string" && parsed["runId"] !== "") {
+      durableRunIds.add(parsed["runId"]);
+    }
+    const prevHash = parsed["prevHash"];
+    const hash = parsed["hash"];
+    if (typeof prevHash !== "string" || !HEX_64.test(prevHash)) {
+      problems.push(`line ${lineNum}: missing or malformed prevHash`);
+    } else if (prevHash !== expectedPrev) {
+      problems.push(`line ${lineNum}: prevHash mismatch (expected ${expectedPrev.slice(0, 12)}..., got ${prevHash.slice(0, 12)}...)`);
+    }
+    if (typeof hash !== "string" || !HEX_64.test(hash)) {
+      problems.push(`line ${lineNum}: missing or malformed hash`);
+      expectedPrev = sha256Text(raw);
+    } else {
+      const actualHash = computeRunLogHash(parsed, typeof prevHash === "string" ? prevHash : "");
+      if (hash !== actualHash) {
+        problems.push(`line ${lineNum}: hash mismatch (line contents were modified)`);
+      }
+      expectedPrev = hash;
+    }
+  }
+
+  const durationMs = firstAt !== undefined && lastAt !== undefined ? lastAt - firstAt : 0;
+  if (firstAt !== undefined && lastAt !== undefined) {
+    if (durationMs < 0) {
+      problems.push(`timestamps move backward from first line (${new Date(firstAt).toISOString()}) to last (${new Date(lastAt).toISOString()})`);
+    } else if (durationMs < minDurationMs) {
+      const coveredHours = (durationMs / 3_600_000).toFixed(2);
+      const requiredHours = (minDurationMs / 3_600_000).toFixed(2);
+      problems.push(`log span ${coveredHours}h is less than required ${requiredHours}h (first ${new Date(firstAt).toISOString()}, last ${new Date(lastAt).toISOString()})`);
+    }
+  }
+
+  return {
+    ok: problems.length === 0,
+    lines: rawLines.length,
+    firstAt,
+    lastAt,
+    durationMs,
+    durableRunIds: [...durableRunIds],
+    problems,
+  };
 }
 
 /**

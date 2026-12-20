@@ -1,0 +1,159 @@
+import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { GENESIS_HASH, appendRunLog, canonicalJson, computeRunLogHash, verifyRunLogChain } from "../gatekeeper/run-log.js";
+import { runLogPath } from "../gatekeeper/sonar-fix.js";
+import { tempDir } from "../test-helpers.js";
+import { parseWorkerArgs } from "../worker/args.js";
+import { runWorker } from "../worker/run.js";
+import { parseVerifyLogArgs, verifyNightStores } from "./verify-log.js";
+
+describe("hash-chained run-log", () => {
+  it("chains every appended line from GENESIS_HASH and verifies a 6h+ log", () => {
+    const file = join(tempDir(), "run-log.jsonl");
+    appendRunLog(file, {
+      kind: "worker-start",
+      at: "2026-12-20T00:00:00.000Z",
+      workerId: "w1",
+      night: "2026-12-19",
+      recoveredJobs: [],
+      budgetUsed: 0,
+      budgetMax: 80,
+    });
+    appendRunLog(file, {
+      kind: "durable-run",
+      at: "2026-12-20T03:00:00.000Z",
+      runId: "r1",
+      status: "queued",
+    });
+    appendRunLog(file, {
+      kind: "worker-end",
+      at: "2026-12-20T06:00:01.000Z",
+      workerId: "w1",
+      ok: true,
+      budgetUsed: 1,
+      budgetMax: 80,
+    });
+
+    const lines = readFileSync(file, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(lines).toHaveLength(3);
+    expect(lines[0]?.["prevHash"]).toBe(GENESIS_HASH);
+    expect(lines[1]?.["prevHash"]).toBe(lines[0]?.["hash"]);
+    expect(lines[2]?.["prevHash"]).toBe(lines[1]?.["hash"]);
+    expect(canonicalJson({ b: 2, a: 1, u: undefined })).toBe('{"a":1,"b":2}');
+    expect(computeRunLogHash({ kind: "x" }, GENESIS_HASH)).toMatch(/^[0-9a-f]{64}$/);
+
+    const ok = verifyRunLogChain(file);
+    expect(ok.ok).toBe(true);
+    expect(ok.lines).toBe(3);
+    expect(ok.durableRunIds).toEqual(["r1"]);
+    expect(ok.durationMs).toBe(6 * 3_600_000 + 1000);
+  });
+
+  it("detects tampering, deleted lines, and logs shorter than 6 hours", () => {
+    const file = join(tempDir(), "run-log.jsonl");
+    appendRunLog(file, {
+      kind: "worker-start",
+      at: "2026-12-20T00:00:00.000Z",
+      workerId: "w1",
+      night: "2026-12-19",
+      recoveredJobs: [],
+      budgetUsed: 0,
+      budgetMax: 80,
+    });
+    appendRunLog(file, {
+      kind: "worker-end",
+      at: "2026-12-20T02:00:00.000Z",
+      workerId: "w1",
+      ok: true,
+      budgetUsed: 0,
+      budgetMax: 80,
+    });
+
+    // Too short (< 6h)
+    const shortRes = verifyRunLogChain(file);
+    expect(shortRes.ok).toBe(false);
+    expect(shortRes.problems.join("\n")).toContain("less than required 6.00h");
+
+    // Passes with 1h requirement
+    expect(verifyRunLogChain(file, { minDurationMs: 3_600_000 }).ok).toBe(true);
+
+    // Tamper with line 1 payload
+    const raw = readFileSync(file, "utf8").trim().split("\n");
+    const tamperedFirst = raw[0]!.replace('"workerId":"w1"', '"workerId":"w2"');
+    writeFileSync(file, `${tamperedFirst}\n${raw[1]}\n`);
+    const tamperedRes = verifyRunLogChain(file, { minDurationMs: 0 });
+    expect(tamperedRes.ok).toBe(false);
+    expect(tamperedRes.problems.join("\n")).toContain("line 1: hash mismatch");
+  });
+
+  it("reports missing or empty log files", () => {
+    const dir = tempDir();
+    expect(verifyRunLogChain(join(dir, "missing.jsonl")).ok).toBe(false);
+    const empty = join(dir, "empty.jsonl");
+    writeFileSync(empty, "\n");
+    expect(verifyRunLogChain(empty).problems[0]).toContain("empty");
+  });
+});
+
+describe("verifyNightStores", () => {
+  it("verifies all stores from a real worker run and fails on tampering or short span", async () => {
+    const dataDir = tempDir();
+    mkdirSync(dataDir, { recursive: true });
+    let t = Date.parse("2026-12-20T00:00:00.000Z");
+    const args = parseWorkerArgs(["--data", dataDir, "--step-ms", "0", "--demo-job", "demo-1", "--exit-when-idle", "--config", join(dataDir, "none.yaml")]);
+    await runWorker(args, () => undefined, {
+      env: {},
+      now: () => {
+        const current = t;
+        t += 2 * 3_600_000;
+        return current;
+      },
+    });
+
+    const ok = await verifyNightStores({ dataDir });
+    expect(ok.ok).toBe(true);
+    expect(ok.checks.every((c) => c.ok)).toBe(true);
+    expect(ok.report).toContain("PASS: verified 6 store(s)");
+
+    // Fails when 6h not met if we require 100h
+    const tooShort = await verifyNightStores({ dataDir, minDurationMs: 100 * 3_600_000 });
+    expect(tooShort.ok).toBe(false);
+    expect(tooShort.report).toContain("FAIL [run-log]");
+
+    // Fails when work-queue is tampered with a corrupt line
+    appendFileSync(join(dataDir, "queue.jsonl"), "{corrupt\n");
+    const badQueue = await verifyNightStores({ dataDir });
+    expect(badQueue.ok).toBe(false);
+    expect(badQueue.report).toContain("FAIL [work-queue]");
+
+    // Fails when run-log is modified
+    const logContent = readFileSync(runLogPath(dataDir), "utf8").replace("demo-1", "demo-2");
+    writeFileSync(runLogPath(dataDir), logContent);
+    const badLog = await verifyNightStores({ dataDir });
+    expect(badLog.ok).toBe(false);
+    expect(badLog.report).toContain("FAIL [run-log]");
+
+    // Fails when budget ledger has corrupt line, saga journal is missing, or durable-runs is missing
+    writeFileSync(join(dataDir, "budget", "tirion-runs-2026-12-19.jsonl"), "{bad\n");
+    rmSync(join(dataDir, "journal.jsonl"));
+    rmSync(join(dataDir, "durable-runs.json"));
+    rmSync(join(dataDir, "omega-trace.jsonl"));
+    const manyBad = await verifyNightStores({ dataDir });
+    expect(manyBad.ok).toBe(false);
+    expect(manyBad.report).toContain("FAIL [omega-durable-runs]");
+    expect(manyBad.report).toContain("FAIL [saga-journal]");
+    expect(manyBad.report).toContain("FAIL [omega-trace]");
+    expect(manyBad.report).toContain("FAIL [budget-ledger]");
+  }, 30_000);
+
+  it("parses CLI args", () => {
+    expect(parseVerifyLogArgs(["--data", "/d"])).toEqual({ dataDir: "/d", minHours: 6 });
+    expect(parseVerifyLogArgs(["--data", "/d", "--run-store", "/r.json", "--min-hours", "0.5"])).toEqual({
+      dataDir: "/d",
+      runStorePath: "/r.json",
+      minHours: 0.5,
+    });
+    expect(() => parseVerifyLogArgs(["--data", "/d", "--min-hours", "-1"])).toThrow("--min-hours must be a non-negative number");
+  });
+});

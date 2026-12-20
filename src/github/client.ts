@@ -12,6 +12,7 @@ export type HttpFetch = (
 ) => Promise<{ readonly status: number; readonly ok: boolean; text(): Promise<string> }>;
 
 export const GITHUB_API_URL = "https://api.github.com";
+export const DEFAULT_GITHUB_TIMEOUT_MS = 30_000;
 
 export interface PullRequest {
   readonly number: number;
@@ -46,6 +47,7 @@ export interface GitHubClient {
 export interface GitHubConfig {
   readonly token: string;
   readonly apiUrl?: string;
+  readonly timeoutMs?: number;
 }
 
 /** Reads GITHUB_TOKEN (and optional GITHUB_API_URL). The error names the variable, never a value. */
@@ -99,6 +101,7 @@ export function createGitHubClient(config: GitHubConfig, fetchImpl: HttpFetch = 
     const response = await fetchImpl(`${base}${path}`, {
       method,
       headers,
+      signal: AbortSignal.timeout(config.timeoutMs ?? DEFAULT_GITHUB_TIMEOUT_MS),
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
     const text = await response.text();

@@ -53,13 +53,33 @@ export function errorDetail(body: string, secret: string): string {
   return secret ? detail.split(secret).join("***") : detail;
 }
 
+export const DEFAULT_SONAR_HTTP_TIMEOUT_MS = 30_000;
+
+export interface SonarHttpOptions {
+  readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
+}
+
 const realFetch: SonarFetch = (url, init) => fetch(url, init);
 
-export function createSonarHttp(config: SonarConfig, fetchImpl: SonarFetch = realFetch, signal?: AbortSignal): SonarHttp {
+export function createSonarHttp(
+  config: SonarConfig,
+  fetchImpl: SonarFetch = realFetch,
+  signalOrOptions?: AbortSignal | SonarHttpOptions,
+): SonarHttp {
   const headers = { Authorization: `Bearer ${config.token}`, Accept: "application/json" };
+  const opts: SonarHttpOptions =
+    signalOrOptions === undefined
+      ? {}
+      : signalOrOptions instanceof AbortSignal
+        ? { signal: signalOrOptions }
+        : signalOrOptions;
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_SONAR_HTTP_TIMEOUT_MS;
   return {
     async get(path, params) {
-      const response = await fetchImpl(buildUrl(config.baseUrl, path, params), signal ? { headers, signal } : { headers });
+      const timeoutSignal = AbortSignal.timeout(timeoutMs);
+      const signal = opts.signal === undefined ? timeoutSignal : AbortSignal.any([opts.signal, timeoutSignal]);
+      const response = await fetchImpl(buildUrl(config.baseUrl, path, params), { headers, signal });
       const body = await response.text();
       if (!response.ok) throw new SonarApiError(response.status, path, errorDetail(body, config.token));
       try {

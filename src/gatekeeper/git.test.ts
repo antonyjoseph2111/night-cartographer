@@ -1,9 +1,15 @@
+import { chmodSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeFork } from "../../test/fixtures/gatekeeper/fakes.js";
-import { readFileSync } from "node:fs";
+import { resetGitBinCache } from "../git-bin.js";
 import { isAlive, tempDir, waitFor } from "../test-helpers.js";
 import { ensureClone, ensureWorktree, git, gitAuthEnv, runCommand, runTests } from "./git.js";
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  resetGitBinCache();
+});
 
 describe("gitAuthEnv", () => {
   it("authenticates github.com over HTTPS through env config, never argv", () => {
@@ -33,6 +39,12 @@ describe("worktrees", () => {
     expect(await ensureWorktree(clone, second, "nightshift/x", "main")).toEqual({ created: false });
     await expect(ensureWorktree(clone, second, "nightshift/y", "main")).rejects.toThrow("is on nightshift/x, expected nightshift/y");
     await expect(git(clone, ["rev-parse", "no-such-ref"])).rejects.toThrow("git rev-parse failed");
+    const slowGit = join(tempDir(), "slow-git.sh");
+    writeFileSync(slowGit, "#!/bin/sh\nsleep 5\n");
+    chmodSync(slowGit, 0o755);
+    vi.stubEnv("NIGHTSHIFT_GIT_BIN", slowGit);
+    resetGitBinCache();
+    await expect(git(clone, ["status"], { remoteUrl: fork, timeoutMs: 50 })).rejects.toThrow(/git status failed \(exit 137\)/);
   });
 });
 
