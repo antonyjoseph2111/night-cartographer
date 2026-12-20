@@ -1,0 +1,27 @@
+{
+  "paging": { "pageIndex": 1, "pageSize": 500, "total": 1 },
+  "baseComponent": {
+    "key": "acme_legacy",
+    "qualifier": "TRK",
+    "measures": [
+      { "metric": "bugs", "value": "4" },
+      { "metric": "vulnerabilities", "value": "0" },
+      { "metric": "code_smells", "value": "31" },
+      { "metric": "coverage", "value": "50.0" },
+      { "metric": "cognitive_complexity", "value": "77" },
+      { "metric": "ncloc", "value": "900" }
+    ]
+  },
+  "components": [
+    {
+      "key": "acme_legacy:lib/main.ts",
+      "qualifier": "FIL",
+      "path": "lib/main.ts",
+      "measures": [
+        { "metric": "bugs", "value": "4" },
+        { "metric": "code_smells", "value": "31" },
+        { "metric": "ncloc", "value": "900" }
+      ]
+    }
+  ]
+}

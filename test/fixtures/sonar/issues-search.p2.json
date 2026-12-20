@@ -1,0 +1,21 @@
+{
+  "total": 3,
+  "p": 2,
+  "ps": 2,
+  "paging": { "pageIndex": 2, "pageSize": 2, "total": 3 },
+  "issues": [
+    {
+      "key": "AY-vuln-1",
+      "rule": "typescript:S5332",
+      "severity": "CRITICAL",
+      "component": "acme_shop:src/auth.ts",
+      "project": "acme_shop",
+      "textRange": { "startLine": 12, "endLine": 12, "startOffset": 0, "endOffset": 30 },
+      "status": "OPEN",
+      "message": "Using http protocol is insecure. Use https instead.",
+      "type": "VULNERABILITY",
+      "impacts": [{ "softwareQuality": "SECURITY", "severity": "HIGH" }]
+    }
+  ],
+  "components": [{ "key": "acme_shop:src/auth.ts", "path": "src/auth.ts" }]
+}

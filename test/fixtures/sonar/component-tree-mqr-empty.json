@@ -1,0 +1,19 @@
+{
+  "paging": { "pageIndex": 1, "pageSize": 500, "total": 1 },
+  "baseComponent": {
+    "key": "acme_legacy",
+    "qualifier": "TRK",
+    "measures": [
+      { "metric": "coverage", "value": "50.0" },
+      { "metric": "ncloc", "value": "900" }
+    ]
+  },
+  "components": [
+    {
+      "key": "acme_legacy:lib/main.ts",
+      "qualifier": "FIL",
+      "path": "lib/main.ts",
+      "measures": [{ "metric": "ncloc", "value": "900" }]
+    }
+  ]
+}

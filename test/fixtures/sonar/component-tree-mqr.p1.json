@@ -1,0 +1,43 @@
+{
+  "paging": { "pageIndex": 1, "pageSize": 2, "total": 3 },
+  "baseComponent": {
+    "key": "acme_shop",
+    "name": "shop",
+    "qualifier": "TRK",
+    "measures": [
+      { "metric": "reliability_issues", "value": "{\"LOW\":0,\"MEDIUM\":2,\"HIGH\":1,\"INFO\":0,\"BLOCKER\":0,\"total\":3}" },
+      { "metric": "security_issues", "value": "{\"LOW\":0,\"MEDIUM\":0,\"HIGH\":1,\"INFO\":0,\"BLOCKER\":0,\"total\":1}" },
+      { "metric": "software_quality_maintainability_issues", "value": "12" },
+      { "metric": "coverage", "value": "81.4" },
+      { "metric": "cognitive_complexity", "value": "143" },
+      { "metric": "ncloc", "value": "2310" }
+    ]
+  },
+  "components": [
+    {
+      "key": "acme_shop:src/cart.ts",
+      "name": "cart.ts",
+      "qualifier": "FIL",
+      "path": "src/cart.ts",
+      "language": "ts",
+      "measures": [
+        { "metric": "software_quality_reliability_issues", "value": "2" },
+        { "metric": "coverage", "value": "64.0" },
+        { "metric": "cognitive_complexity", "value": "38" },
+        { "metric": "ncloc", "value": "410" }
+      ]
+    },
+    {
+      "key": "acme_shop:src/auth.ts",
+      "name": "auth.ts",
+      "qualifier": "FIL",
+      "path": "src/auth.ts",
+      "language": "ts",
+      "measures": [
+        { "metric": "software_quality_security_issues", "value": "1" },
+        { "metric": "coverage", "value": "90.2" },
+        { "metric": "ncloc", "value": "120" }
+      ]
+    }
+  ]
+}

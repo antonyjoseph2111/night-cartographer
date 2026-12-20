@@ -1,0 +1,203 @@
+import { sleep as realSleep } from "../jobs/echo-steps.js";
+import { loadSonarConfig, type SonarConfig } from "./config.js";
+import { SonarApiError, createSonarHttp, type QueryParams, type SonarFetch, type SonarHttp } from "./http.js";
+import {
+  COMMON_METRICS,
+  LEGACY_METRICS,
+  MQR_METRICS,
+  asArray,
+  asRecord,
+  componentMeasures,
+  hasAnyMetric,
+  parseGate,
+  parseHotspots,
+  parseIssues,
+  totalOf,
+} from "./parse.js";
+import type { ComponentMeasures, PrGateResult, QualityMetricSet, SonarHotspot, SonarIssue, SonarMeasures, SonarSnapshot } from "./types.js";
+
+/** Sonar search endpoints refuse results past the 10,000th. */
+export const SEARCH_RESULT_CAP = 10_000;
+
+export interface PollOptions {
+  readonly timeoutMs: number;
+  readonly initialDelayMs: number;
+  readonly maxDelayMs: number;
+  readonly factor: number;
+}
+
+export const DEFAULT_POLL: PollOptions = { timeoutMs: 15 * 60_000, initialDelayMs: 5_000, maxDelayMs: 60_000, factor: 2 };
+
+export interface SonarClientOptions {
+  readonly http: SonarHttp;
+  readonly organization: string;
+  /** Page size for every paged endpoint (Sonar's maximum is 500). */
+  readonly pageSize?: number;
+  readonly poll?: Partial<PollOptions>;
+  readonly sleep?: (ms: number) => Promise<void>;
+  readonly now?: () => number;
+  readonly log?: (message: string) => void;
+}
+
+export interface SonarClient {
+  sweep(projectKey: string): Promise<SonarSnapshot>;
+  prGate(projectKey: string, prNumber: number, poll?: Partial<PollOptions>): Promise<PrGateResult>;
+}
+
+/** Fetches every page of a search: stops at `total`, an empty page, or the 10,000-result cap. */
+export async function fetchAllPages<T>(
+  fetchPage: (page: number) => Promise<unknown>,
+  parse: (body: unknown) => T[],
+  pageSize: number,
+): Promise<{ items: T[]; total: number }> {
+  const items: T[] = [];
+  let total = 0;
+  for (let page = 1; ; page++) {
+    const body = await fetchPage(page);
+    total = Math.max(total, totalOf(body));
+    const batch = parse(body);
+    items.push(...batch);
+    if (batch.length === 0 || items.length >= total || page * pageSize >= SEARCH_RESULT_CAP) return { items, total };
+  }
+}
+
+/** The next backoff delay, capped. */
+export const nextDelay = (delay: number, poll: PollOptions): number => Math.min(poll.maxDelayMs, delay * poll.factor);
+
+/** Server gate status → ours; undefined while the PR analysis is not there yet. */
+export function gateOutcome(status: string | undefined): "OK" | "ERROR" | undefined {
+  if (status === "OK" || status === "WARN") return "OK";
+  if (status === "ERROR") return "ERROR";
+  return undefined;
+}
+
+/** 404 (no analysis yet) and 5xx are worth polling again; anything else is a real failure. */
+export const isPending = (error: unknown): boolean =>
+  error instanceof SonarApiError && (error.status === 404 || error.status >= 500);
+
+export function createSonarClient(options: SonarClientOptions): SonarClient {
+  const { http, organization } = options;
+  const pageSize = options.pageSize ?? 500;
+  const wait = options.sleep ?? realSleep;
+  const now = options.now ?? Date.now;
+  const log = options.log ?? (() => undefined);
+
+  const searchIssues = (projectKey: string, extra: QueryParams) =>
+    fetchAllPages(
+      (p) => http.get("api/issues/search", { organization, componentKeys: projectKey, resolved: false, ps: pageSize, p, ...extra }),
+      parseIssues,
+      pageSize,
+    );
+
+  async function componentTree(projectKey: string, metrics: readonly string[]): Promise<{ base: unknown; components: unknown[] }> {
+    let base: unknown;
+    const { items } = await fetchAllPages(
+      async (p) => {
+        const body = await http.get("api/measures/component_tree", {
+          component: projectKey,
+          metricKeys: metrics.join(","),
+          qualifiers: "FIL",
+          ps: pageSize,
+          p,
+        });
+        base ??= asRecord(body)["baseComponent"];
+        return body;
+      },
+      (body) => asArray(asRecord(body)["components"]),
+      pageSize,
+    );
+    return { base, components: items };
+  }
+
+  /** MQR metrics first; a 404 (unknown metric keys) or no MQR values at the project falls back to legacy. */
+  async function measures(projectKey: string): Promise<SonarMeasures> {
+    const attempts: [QualityMetricSet, readonly string[]][] = [
+      ["mqr", MQR_METRICS],
+      ["legacy", LEGACY_METRICS],
+    ];
+    let last: { base: unknown; components: unknown[] } | undefined;
+    for (const [set, qualityMetrics] of attempts) {
+      try {
+        last = await componentTree(projectKey, [...qualityMetrics, ...COMMON_METRICS]);
+      } catch (error) {
+        if (set === "mqr" && error instanceof SonarApiError && error.status === 404) {
+          log(`sonar ${projectKey}: MQR metrics unavailable (${error.message}); trying legacy metrics`);
+          continue;
+        }
+        throw error;
+      }
+      const project = componentMeasures(last.base, set);
+      if (hasAnyMetric(project.values, qualityMetrics)) {
+        return { metricSet: set, project, files: last.components.map((c) => componentMeasures(c, set)) };
+      }
+      if (set === "mqr") log(`sonar ${projectKey}: no MQR measures; trying legacy metrics`);
+    }
+    const toNone = (c: unknown): ComponentMeasures => componentMeasures(c, "none");
+    return { metricSet: "none", project: toNone(last?.base), files: (last?.components ?? []).map(toNone) };
+  }
+
+  return {
+    async sweep(projectKey) {
+      const fetchedAt = new Date(now()).toISOString();
+      const measured = await measures(projectKey);
+      const issues = await searchIssues(projectKey, {});
+      const hotspots = await fetchAllPages<SonarHotspot>(
+        (p) => http.get("api/hotspots/search", { projectKey, status: "TO_REVIEW", ps: pageSize, p }),
+        parseHotspots,
+        pageSize,
+      );
+      if (issues.items.length < issues.total) {
+        log(`sonar ${projectKey}: ${issues.total} open issues, fetched the first ${issues.items.length}`);
+      }
+      return {
+        projectKey,
+        fetchedAt,
+        measures: measured,
+        issues: issues.items,
+        issuesTotal: issues.total,
+        hotspots: hotspots.items,
+      };
+    },
+
+    async prGate(projectKey, prNumber, pollOverrides) {
+      const poll: PollOptions = { ...DEFAULT_POLL, ...options.poll, ...pollOverrides };
+      const pullRequest = String(prNumber);
+      const started = now();
+      let delay = poll.initialDelayMs;
+      for (let polls = 1; ; polls++) {
+        let status: "OK" | "ERROR" | undefined;
+        let conditions: PrGateResult["conditions"] = [];
+        try {
+          const gate = parseGate(await http.get("api/qualitygates/project_status", { projectKey, pullRequest }));
+          status = gateOutcome(gate.status);
+          conditions = gate.conditions;
+          if (status === undefined) log(`sonar ${projectKey} PR ${pullRequest}: gate status ${gate.status ?? "missing"}; waiting`);
+        } catch (error) {
+          if (!isPending(error)) throw error;
+          log(`sonar ${projectKey} PR ${pullRequest}: ${(error as Error).message}; waiting`);
+        }
+        if (status !== undefined) {
+          const newIssues: SonarIssue[] = (await searchIssues(projectKey, { pullRequest })).items;
+          return { status, conditions, newIssues, polls };
+        }
+        const remaining = poll.timeoutMs - (now() - started);
+        if (remaining <= 0) {
+          log(`sonar ${projectKey} PR ${pullRequest}: no analysis after ${poll.timeoutMs} ms`);
+          return { status: "TIMEOUT", conditions: [], newIssues: [], polls };
+        }
+        await wait(Math.min(delay, remaining));
+        delay = nextDelay(delay, poll);
+      }
+    },
+  };
+}
+
+/** A client wired to the real network from SONAR_TOKEN / SONAR_ORGANIZATION / SONAR_HOST_URL. */
+export function sonarClientFromEnv(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  extra: Omit<SonarClientOptions, "http" | "organization"> & { fetch?: SonarFetch } = {},
+): SonarClient {
+  const config: SonarConfig = loadSonarConfig(env);
+  const { fetch: fetchImpl, ...rest } = extra;
+  return createSonarClient({ ...rest, http: createSonarHttp(config, fetchImpl), organization: config.organization });
+}
