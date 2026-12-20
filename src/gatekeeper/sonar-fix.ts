@@ -170,12 +170,21 @@ export function sonarFixSteps(job: Job, context: JobContext, deps: GatekeeperDep
   const shouldRun = (prior: Prior, round: number): boolean =>
     round === 0 ? true : roundVerdict(prior, round - 1, repo.testCommand).kind === "failed";
 
+  // What the morning report says about this job; copied into the run log with the worktree and done steps.
+  const issueFacts = {
+    repo: repo.name,
+    issue: issue.key,
+    rule: issue.rule,
+    message: issue.message,
+    file: `${issue.path ?? issue.component}${issue.line === undefined ? "" : `:${issue.line}`}`,
+  };
+
   const worktreeStep: SagaStep = {
     stepId: "worktree",
     run: async () => {
       await ensureClone(clonePath, repo.defaultBranch, gitContext());
       const { created } = await ensureWorktree(clonePath, worktree, branch, repo.defaultBranch);
-      return { branch, worktree, base: await headSha(worktree), created };
+      return { ...issueFacts, branch, worktree, base: await headSha(worktree), created };
     },
     compensate: () => undefined,
   };
@@ -322,7 +331,14 @@ export function sonarFixSteps(job: Job, context: JobContext, deps: GatekeeperDep
       const last = lastRound(priorResults, rounds);
       const verdict = roundVerdict(priorResults, last, repo.testCommand);
       const prNumber = latest(undefined, priorResults, "pr_number");
-      const base = { rounds: last + 1, issue: issue.key, branch, ...(typeof prNumber === "number" ? { pr_number: prNumber } : {}) };
+      const prUrl = latest(undefined, priorResults, "pr_url");
+      const base = {
+        ...issueFacts,
+        rounds: last + 1,
+        branch,
+        ...(typeof prNumber === "number" ? { pr_number: prNumber } : {}),
+        ...(typeof prUrl === "string" ? { pr_url: prUrl } : {}),
+      };
       if (verdict.kind === "passed") {
         log(`job ${job.step_id}: quality gate passed; PR #${String(prNumber)} stays open for review`);
         return { ...base, result: "passed" };
@@ -363,7 +379,7 @@ export function sonarSweepSteps(job: Job, deps: GatekeeperDeps): SagaStep[] {
         `sweep ${repo.name}: ${snapshot.issues.length} open issues, picked ${picked.length}, ` +
           `enqueued ${enqueued} fix job(s) (${picked.length - enqueued} already queued)`,
       );
-      return { issues: snapshot.issues.length, picked: picked.map((i) => i.key), enqueued, deduped: picked.length - enqueued };
+      return { repo: repo.name, issues: snapshot.issues.length, picked: picked.map((i) => i.key), enqueued, deduped: picked.length - enqueued };
     },
     compensate: () => undefined,
   };

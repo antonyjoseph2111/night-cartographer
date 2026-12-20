@@ -75,6 +75,8 @@ export interface DurableWorkerRunOptions<T> {
   readonly recoverStaleAfterMs?: number;
   readonly workerId?: string;
   readonly log?: (message: string) => void;
+  /** Called when a run is recovered (`recovered`), queued (`queued`) and when it ends (its final status). */
+  readonly onRun?: (runId: string, status: string) => void;
 }
 
 /**
@@ -85,7 +87,11 @@ export interface DurableWorkerRunOptions<T> {
 export async function runDurably<T>(options: DurableWorkerRunOptions<T>): Promise<{ result: T | undefined; runs: readonly DurableRunRecord[] }> {
   const log = options.log ?? (() => undefined);
   const store = new FileDurableRunStore(durableRunsPath(options.dataDir));
-  for (const id of await recoverOrphanedRuns(store)) log(`recovered stale durable run ${id}`);
+  const onRun = options.onRun ?? (() => undefined);
+  for (const id of await recoverOrphanedRuns(store)) {
+    log(`recovered stale durable run ${id}`);
+    onRun(id, "recovered");
+  }
   let result: T | undefined;
   const runtime = {
     run: async (agent: AgentSpec, input: { sessionId?: string }) => {
@@ -98,13 +104,17 @@ export async function runDurably<T>(options: DurableWorkerRunOptions<T>): Promis
     reason: "worker started",
     ...(options.metadata === undefined ? {} : { metadata: options.metadata }),
   });
-  if (submitted !== undefined) log(`durable run ${submitted.id} queued`);
+  if (submitted !== undefined) {
+    log(`durable run ${submitted.id} queued`);
+    onRun(submitted.id, "queued");
+  }
   const worker = new DurableRunWorker({
     controller,
     recoverStaleAfterMs: options.recoverStaleAfterMs ?? DEFAULT_RECOVER_STALE_AFTER_MS,
     ...(options.workerId === undefined ? {} : { workerId: options.workerId }),
   });
   const { runs } = await worker.run();
+  for (const run of runs) onRun(run.id, run.status);
   const failed = runs.find((run) => run.status === "failed");
   if (failed !== undefined) throw new Error(`durable run ${failed.id} failed: ${failed.error ?? "unknown error"}`);
   for (const run of runs) log(`durable run ${run.id} ${run.status}`);

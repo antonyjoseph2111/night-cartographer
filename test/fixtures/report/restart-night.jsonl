@@ -1,0 +1,16 @@
+{"kind":"worker-start","at":"2026-12-20T01:00:00.000Z","workerId":"worker-100","night":"2026-12-19","recoveredJobs":[],"budgetUsed":0,"budgetMax":20}
+{"kind":"durable-run","at":"2026-12-20T01:00:00.500Z","runId":"durable_run_r","status":"queued"}
+{"kind":"step","at":"2026-12-20T01:00:20.000Z","jobId":"sonar-sweep:shop:2026-12-19","step":"sweep","outcome":"ok","durationMs":19000,"model":null,"sessionId":null,"prNumber":null,"gateStatus":null,"stepIndex":1,"stepCount":1,"data":{"repo":"shop","issues":5,"picked":["AY-1"],"enqueued":1}}
+{"kind":"job-outcome","at":"2026-12-20T01:00:20.100Z","jobId":"sonar-sweep:shop:2026-12-19","outcome":"done","compensated":[]}
+{"kind":"step","at":"2026-12-20T01:01:00.000Z","jobId":"sonar-fix:shop:AY-1","step":"worktree","outcome":"ok","durationMs":30000,"model":null,"sessionId":null,"prNumber":null,"gateStatus":null,"stepIndex":1,"stepCount":14,"data":{"repo":"shop","issue":"AY-1","rule":"typescript:S2259","message":"TypeError can be thrown as \"item\" might be null here.","file":"src/cart.ts:88"}}
+{"kind":"step","at":"2026-12-20T01:12:00.000Z","jobId":"sonar-fix:shop:AY-1","step":"fix-0","outcome":"ok","durationMs":660000,"model":"claude-plan/claude-sonnet-5-5","sessionId":"sess_a","prNumber":null,"gateStatus":null,"stepIndex":2,"stepCount":14,"data":{"round":0}}
+{"kind":"step","at":"2026-12-20T01:12:
+{"kind":"worker-start","at":"2026-12-20T01:13:00.000Z","workerId":"worker-200","night":"2026-12-19","recoveredJobs":["sonar-fix:shop:AY-1"],"budgetUsed":1,"budgetMax":20}
+{"kind":"durable-run","at":"2026-12-20T01:13:01.000Z","runId":"durable_run_r","status":"recovered"}
+{"kind":"step","at":"2026-12-20T01:14:00.000Z","jobId":"sonar-fix:shop:AY-1","step":"test-0","outcome":"ok","durationMs":55000,"model":null,"sessionId":"sess_a","prNumber":null,"gateStatus":null,"stepIndex":3,"stepCount":14,"data":{"round":0,"passed":true,"exit_code":0}}
+{"kind":"step","at":"2026-12-20T01:14:20.000Z","jobId":"sonar-fix:shop:AY-1","step":"pr-0","outcome":"ok","durationMs":20000,"model":null,"sessionId":"sess_a","prNumber":9,"gateStatus":null,"stepIndex":4,"stepCount":14,"data":{"round":0,"pr_url":"https://github.com/acme/shop/pull/9","reused":false}}
+{"kind":"step","at":"2026-12-20T01:20:00.000Z","jobId":"sonar-fix:shop:AY-1","step":"gate-0","outcome":"ok","durationMs":340000,"model":null,"sessionId":"sess_a","prNumber":9,"gateStatus":"OK","stepIndex":5,"stepCount":14,"data":{"round":0,"failing":[],"new_issues":0}}
+{"kind":"step","at":"2026-12-20T01:20:05.000Z","jobId":"sonar-fix:shop:AY-1","step":"done","outcome":"passed","durationMs":5000,"model":null,"sessionId":"sess_a","prNumber":9,"gateStatus":null,"stepIndex":14,"stepCount":14,"data":{"repo":"shop","issue":"AY-1","rule":"typescript:S2259","message":"TypeError can be thrown as \"item\" might be null here.","file":"src/cart.ts:88","pr_url":"https://github.com/acme/shop/pull/9","rounds":1}}
+{"kind":"job-outcome","at":"2026-12-20T01:20:05.100Z","jobId":"sonar-fix:shop:AY-1","outcome":"done","compensated":[]}
+{"kind":"durable-run","at":"2026-12-20T01:20:10.000Z","runId":"durable_run_r","status":"succeeded"}
+{"kind":"worker-end","at":"2026-12-20T01:20:10.000Z","workerId":"worker-200","ok":true,"budgetUsed":1,"budgetMax":20}

@@ -3,10 +3,12 @@ import { join } from "node:path";
 import { FileOmegaDurableTaskJournalStore } from "@future-agi/omega-core";
 import { loadNightshiftConfig, repoNamed, type NightshiftConfig } from "../config/nightshift.js";
 import { openTirionBudget } from "../gatekeeper/budget.js";
+import { appendRunLog, type RunLogLine } from "../gatekeeper/run-log.js";
 import {
   SONAR_FIX_TYPE,
   SONAR_SWEEP_TYPE,
   budgetAdmission,
+  runLogPath,
   sonarFixSteps,
   sonarSweepSteps,
   sweepJob,
@@ -21,6 +23,9 @@ import { journalPath, queuePath } from "../paths.js";
 import { sonarClientFromEnv, type SonarClient } from "../sonar/client.js";
 import type { SonarFetch } from "../sonar/http.js";
 import type { TirionRunner } from "../tirion/runner.js";
+import { runReport } from "../report/cli.js";
+import type { PostFetch } from "../report/generate.js";
+import { checkTimeZone } from "../report/render.js";
 import type { WorkerArgs } from "./args.js";
 import { runDurably } from "./durable.js";
 import { drainQueue, type JobHandler, type ProcessOutcome } from "./process.js";
@@ -33,6 +38,23 @@ export interface WorkerEnv {
   readonly tirionRunner?: TirionRunner;
   readonly gatekeeper?: Partial<Pick<GatekeeperDeps, "gatePoll" | "sleep" | "testTimeoutMs">>;
   readonly now?: () => number;
+  readonly discordFetch?: PostFetch;
+}
+
+/** The run-log line for a job outcome the worker settled (never `idle`). */
+export function outcomeEvent(outcome: ProcessOutcome, at: string): RunLogLine | undefined {
+  switch (outcome.kind) {
+    case "idle":
+      return undefined;
+    case "done":
+      return { kind: "job-outcome", at, jobId: outcome.jobId, outcome: "done", compensated: [...outcome.compensated] };
+    case "limited":
+      return { kind: "job-outcome", at, jobId: outcome.jobId, outcome: "limited", reason: outcome.reason, until: new Date(outcome.until).toISOString(), why: outcome.why };
+    case "held":
+      return { kind: "job-outcome", at, jobId: outcome.jobId, outcome: "held", reason: outcome.reason, until: new Date(outcome.until).toISOString() };
+    case "failed":
+      return { kind: "job-outcome", at, jobId: outcome.jobId, outcome: "failed", reason: outcome.error };
+  }
 }
 
 function lazy<T>(make: () => T): () => T {
@@ -58,11 +80,41 @@ export async function runWorker(
   const now = boundaries.now ?? Date.now;
   const config = loadNightshiftConfig(args.configPath);
   const queue = openJobQueue({ filePath: queuePath(args.dataDir) });
+  const runLog = runLogPath(args.dataDir);
+  const at = () => new Date(now()).toISOString();
+  const workerId = `worker-${process.pid}`;
+  let budgetRef: ReturnType<typeof openTirionBudget> | undefined;
+  let ended = false;
+  const end = (ok: boolean, error?: unknown) => {
+    if (ended || budgetRef === undefined) return;
+    ended = true;
+    appendRunLog(runLog, {
+      kind: "worker-end",
+      at: at(),
+      workerId,
+      ok,
+      budgetUsed: budgetRef.used(),
+      budgetMax: budgetRef.max,
+      ...(error === undefined ? {} : { error: error instanceof Error ? error.message : String(error) }),
+    });
+  };
   try {
+    const recovered: string[] = [];
     for (const item of recoverStaleWork(queue, Date.now())) {
       log(`recovered stale job ${item.idempotencyKey}: ${item.state} (attempts ${item.attempts})`);
+      recovered.push(item.idempotencyKey);
     }
     const budget = openTirionBudget({ maxRuns: config.budget.maxTirionRunsPerNight, dir: join(args.dataDir, "budget"), now: now() });
+    budgetRef = budget;
+    appendRunLog(runLog, {
+      kind: "worker-start",
+      at: at(),
+      workerId,
+      night: budget.night,
+      recoveredJobs: recovered,
+      budgetUsed: budget.used(),
+      budgetMax: budget.max,
+    });
     const submit = (job: Job, label: string) => {
       const { deduped } = submitJob(queue, job);
       log(`${label} ${deduped ? "already submitted (deduped)" : "submitted"}`);
@@ -112,11 +164,15 @@ export async function runWorker(
             queue,
             journal: new FileOmegaDurableTaskJournalStore(journalPath(args.dataDir)),
             handlers,
-            workerId: `worker-${process.pid}`,
+            workerId,
             log,
             now,
             maxLimitWaitMs: config.limits.maxWaitMs,
             admit: budgetAdmission(budget),
+            onOutcome: (outcome) => {
+              const event = outcomeEvent(outcome, at());
+              if (event !== undefined) appendRunLog(runLog, event);
+            },
           },
           { exitWhenIdle: args.exitWhenIdle, pollMs: args.pollMs, sleep },
         );
@@ -124,8 +180,17 @@ export async function runWorker(
         return drained;
       },
       summarize: (drained) => drained.map((o) => o.kind).join(", ") || "idle",
+      onRun: (runId, status) => appendRunLog(runLog, { kind: "durable-run", at: at(), runId, status }),
     });
+    end(true);
+    if (args.report === true) {
+      const reportArgs = { dataDir: args.dataDir, timeZone: checkTimeZone(env["NIGHTSHIFT_TZ"] ?? "UTC"), configPath: args.configPath, aiOpener: false };
+      await runReport(reportArgs, log, { env, now, ...(boundaries.discordFetch === undefined ? {} : { discordFetch: boundaries.discordFetch }) });
+    }
     return outcomes;
+  } catch (error) {
+    end(false, error);
+    throw error;
   } finally {
     queue.close?.();
   }
