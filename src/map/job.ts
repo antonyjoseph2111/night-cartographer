@@ -14,6 +14,7 @@ import { TirionLimited, tirionStep } from "../tirion/step.js";
 import { isFixJob, selectNight } from "../report/facts.js";
 import { PLAIN_PROPERTIES, checkPlain, citationProblem, isConflict, judge, parseClaims, parseConflicts, parseVerdicts, type CheckedClaim, type Claim, type ConflictAnswer, type Verdict } from "./claims.js";
 import { conflictPairs } from "./crosscheck.js";
+import { brokenLinks, declaredSlugs, githubSlug, isAboutLink } from "./links.js";
 import { conflictPrompt, mapperPrompt, verifierPrompt } from "./prompts.js";
 import { claimRecords, knownKeys, otherClaims } from "./facts.js";
 
@@ -204,6 +205,17 @@ export function mapJobSteps(job: Job, deps: MapDeps): SagaStep[] {
     compensate: () => undefined,
   };
 
+  /** Plain code, before any model run: a doc's dead links are found whatever the models do. */
+  const links: SagaStep = {
+    stepId: "links",
+    run: () => {
+      const slugs = [repo.fork, githubSlug(repo.cloneUrl), ...declaredSlugs(worktree)].filter((s): s is string => s !== undefined);
+      const found = brokenLinks(worktree, path, { slugs, branch: repo.defaultBranch });
+      return Promise.resolve({ repo: repo.name, target: path, links: found.map((link) => ({ ...link })) });
+    },
+    compensate: () => undefined,
+  };
+
   const map: SagaStep = {
     stepId: "map",
     run: async (context) => {
@@ -221,6 +233,7 @@ export function mapJobSteps(job: Job, deps: MapDeps): SagaStep[] {
       const checked: CheckedClaim[] = [];
       const open: { claim: Claim; index: number }[] = [];
       for (const claim of candidates) {
+        if (kind === "doc" && claim.property === "exists" && isAboutLink(worktree, claim)) continue;
         const base = { ...claim, source: kind, target: path, status: "unverified" as const, cited: false, refuted: false };
         const outside = claim.file !== path && !claim.file.startsWith(`${trimTrailingSlashes(path)}/`);
         const problem = outside ? `cites ${claim.file}, outside ${path}` : citationProblem(worktree, claim);
@@ -280,5 +293,6 @@ export function mapJobSteps(job: Job, deps: MapDeps): SagaStep[] {
     compensate,
   };
 
-  return withRunLog([checkout, map, verify, compare], { jobId: job.step_id, path: runLog, now });
+  const steps = [checkout, ...(kind === "doc" ? [links] : []), map, verify, compare];
+  return withRunLog(steps, { jobId: job.step_id, path: runLog, now });
 }

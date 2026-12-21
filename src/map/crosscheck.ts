@@ -19,7 +19,7 @@ export const claimKey = (claim: Pick<CheckedClaim, "subject" | "property">): str
 /** One claim as stated on one line: the same side in a later map has the same key. */
 export const sideKey = (claim: CheckedClaim): string => `${claimKey(claim)}|${claim.file}:${claim.line}=${norm(claim.value)}`;
 
-export const pairKey = ({ a, b }: ClaimPair): string => [sideKey(a), sideKey(b)].sort().join("\n");
+export const pairKey = ({ a, b }: ClaimPair): string => [sideKey(a), sideKey(b)].sort((x, y) => x.localeCompare(y)).join("\n");
 
 /**
  * The two claims as a pair worth comparing, the doc first; undefined when they are about different

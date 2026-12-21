@@ -33,7 +33,7 @@ import { claimKey, conflictPairs, crossCheck } from "./crosscheck.js";
 import { NO_CLAIMS, claimDecisions, claimFacts, claimRecords, contradictionText, excerpt, factText, knownKeys, onboardingMarkdown, wrongClaimText } from "./facts.js";
 import { FIXES_PER_MAP, fixJobsRun, mapJob, mapJobSteps, mapTargets, nextMapJob, type MapDeps } from "./job.js";
 import { mapperPrompt, verifierPrompt } from "./prompts.js";
-import { parseNightshiftYaml } from "../config/nightshift.js";
+import { DEFAULT_CONFIG, modelFor, parseNightshiftYaml } from "../config/nightshift.js";
 
 function makeRemoteRepo(files: Record<string, string>): { dir: string; addCommit: (more: Record<string, string>, message?: string) => void } {
   const dir = tempDir("nc-map-repo-");
@@ -228,17 +228,19 @@ describe("prompts and cross-checker", () => {
     const all = [docClaim, codeClaim, callerClaim, refutedCode, otherDoc];
     // verified claims in different words are not a contradiction by themselves
     expect(crossCheck(all)).toEqual([]);
-    expect(conflictPairs(all, []).map(({ a, b }) => `${a.file} ${b.file}`).sort()).toEqual(["AGENTS.md src/checkout.ts", "README.md src/cart.ts", "src/cart.ts src/checkout.ts"]);
+    expect(conflictPairs(all, []).map(({ a, b }) => `${a.file} ${b.file}`).sort((x, y) => x.localeCompare(y))).toEqual(["AGENTS.md src/checkout.ts", "README.md src/cart.ts", "src/cart.ts src/checkout.ts"]);
 
     const refutedDoc: CheckedClaim = { ...docClaim, status: "unverified", refuted: true };
     const contradictions = crossCheck([refutedDoc, codeClaim, callerClaim, refutedCode]);
     expect(contradictions).toEqual([{ subject: "cart.total", property: "unit", a: refutedDoc, b: codeClaim }]);
     expect(contradictionText(contradictions[0]!)).toBe(
-      '`README.md:3` says cart.total unit is dollars ("Total is dollars"), but `src/cart.ts:9` says cents ("return cents;"). I open no PR for this.',
+      'The docs say cart.total unit is dollars (`README.md:3`). The code does "return cents;" (`src/cart.ts:9`).',
     );
     // a disproved code claim is the Mapper's mistake, and an unverified one proves nothing
     expect(crossCheck([refutedDoc, refutedCode, { ...codeClaim, status: "unverified" }])).toEqual([]);
-    expect(contradictionText({ subject: "cart.total", property: "unit", a: codeClaim, b: callerClaim })).toContain("but `src/checkout.ts:4` expects dollars");
+    expect(contradictionText({ subject: "cart.total", property: "unit", a: codeClaim, b: callerClaim })).toBe(
+      'The code says cart.total unit is cents (`src/cart.ts:9`). Elsewhere the code does "chargeDollars(total)" (`src/checkout.ts:4`).',
+    );
   });
 
   it("tracks earlier claims proved wrong across nights and builds onboarding from verified claims only", () => {
@@ -282,7 +284,7 @@ describe("prompts and cross-checker", () => {
     expect(facts.unverified).toHaveLength(2);
     expect(facts.wrong).toHaveLength(1);
     expect(wrongClaimText(facts.wrong[0]!)).toContain("I had verified cart.total · unit = cents (`src/cart.ts:5`); the verifier disproved it at src/cart.ts:5.");
-    expect(onboardingMarkdown(facts)).toContain("Nothing verified yet.");
+    expect(onboardingMarkdown(facts)).toContain("No checked claims yet.");
   });
 });
 
@@ -295,14 +297,14 @@ describe("cases from a live run on actual", () => {
   const portDoc = { subject: "sync-server.port", property: "default", value: "5006", file: INDEX, line: 2, quote: "The server listens on port 5006 by default." };
   const portCode = { subject: "sync-server.port", property: "default", value: "process.env.PORT or 5006", file: CONFIG, line: 2, quote: PORT_LINE };
   const cited = { file: CONFIG, line: 2, quote: PORT_LINE };
-  const nodeLine = "- `AGENTS.md:2` says Node >=22, but `package.json:4` needs >=22.18.0. I open no PR for this.";
-  const missingLine = `- \`${INDEX}:3\` points to \`packages/sync-server/src/load-config.js\`, which does not exist; there is \`${CONFIG}\` instead. I open no PR for this.`;
+  const nodeLine = "- The docs say Node >=22 (`AGENTS.md:2`). The code needs >=22.18.0 (`package.json:4`).";
+  const missingLine = `- The docs link to \`packages/sync-server/src/load-config.js\` (\`${INDEX}:3\`). The code has no such file; it has \`${CONFIG}\` instead.`;
 
   /** Maps the three targets; `compare` answers the one conflict check. */
-  async function mapActual(compare: () => ReturnType<typeof tirionOk>) {
+  async function mapActual(compare: () => ReturnType<typeof tirionOk>, mapsTheLink = true) {
     const remote = makeRemoteRepo({
       "AGENTS.md": "# AGENTS.md\nNode >=22 is required.\n",
-      "package.json": JSON.stringify({ name: "actual", engines: { node: ">=22.18.0" } }, null, 2),
+      "package.json": JSON.stringify({ name: "actual", engines: { node: ">=22.18.0" }, repository: { type: "git", url: "git@github.com:actualbudget/actual.git" } }, null, 2),
       [INDEX]: `# Configuring the Server\n${portDoc.quote}\n${LINK}\n`,
       [CONFIG]: `export const port = {\n  ${PORT_LINE}\n};\n`,
     });
@@ -328,7 +330,7 @@ repos:
       }
       if (prompt.includes(`Map this documentation file: \`${INDEX}\``)) {
         const link = { subject: "/packages/sync-server/src/load-config.js", property: "exists", value: "true", file: INDEX, line: 3, quote: "[/packages/sync-server/src/load-config.js]" };
-        return tirionOk(JSON.stringify({ claims: [portDoc, link] }));
+        return tirionOk(JSON.stringify({ claims: mapsTheLink ? [portDoc, link] : [portDoc] }));
       }
       if (prompt.includes("Map this code module")) return tirionOk(JSON.stringify({ claims: [portCode] }));
       if (prompt.includes("two claims about the same thing")) {
@@ -376,10 +378,32 @@ repos:
     expect(conflict.decide).toEqual([
       nodeLine,
       missingLine,
-      `- \`${INDEX}:2\` says sync-server.port default is 5006 ("${portDoc.quote}"), but \`${CONFIG}:2\` says process.env.PORT or 5006 ("${PORT_LINE}"). I open no PR for this.`,
+      `- The docs say sync-server.port default is 5006 (\`${INDEX}:2\`). The code does "${PORT_LINE}" (\`${CONFIG}:2\`).`,
     ]);
     expect((await mapActual(answer("unsure"))).decide).toEqual([nodeLine, missingLine]);
     expect((await mapActual(answer("conflict", portDoc, { ...portCode, quote: "not on that line" }))).decide).toEqual([nodeLine, missingLine]);
+  });
+
+  it("finds the dead load-config.js link by plain code, whether or not the Mapper mentions it", async () => {
+    for (const mapsTheLink of [true, false]) {
+      const { decide, report } = await mapActual(answer("same"), mapsTheLink);
+      expect(decide).toEqual([nodeLine, missingLine]);
+      // said once under the list, not on every line
+      expect(report.main.split("I open no PR for")).toHaveLength(2);
+      expect(report.main).toContain(`${missingLine}\n\nI open no PR for these.\n`);
+      expect(report.main).not.toContain(".#node");
+      expect(report.json.facts.claims.brokenLinks).toEqual([
+        {
+          repo: "actual",
+          file: INDEX,
+          line: 3,
+          link: "https://github.com/actualbudget/actual/blob/45530638feaacf74c28fddb846ae91170a99d94e/packages/sync-server/src/load-config.js#L43",
+          path: "packages/sync-server/src/load-config.js",
+          found: CONFIG,
+        },
+      ]);
+      expect(report.details).toContain("- Dead links in docs: 1");
+    }
   });
 
   it("reports nothing for the pairs when the check fails, and finishes the job", async () => {
@@ -472,8 +496,8 @@ repos:
     expect(text).not.toContain("exists: true");
     expect(factText(claims[0]!)).toBe("packages/cli exists");
     expect(factText(claims[3]!)).toBe("packages/old is absent");
-    expect(factText(claims[1]!)).toBe(".#typecheck is a script");
-    expect(factText(claims[4]!)).toBe("@acme/cli#lint is not a script");
+    expect(factText(claims[1]!)).toBe("typecheck is a script");
+    expect(factText(claims[4]!)).toBe("lint is not a script");
   });
 
   it("says in plain words what is wrong with each kind of refuted doc claim", () => {
@@ -487,16 +511,62 @@ repos:
         doc({ subject: "sync-server.port", property: "default", value: "80", quote: "Port 80.", evidence: `${CONFIG}:2`, evidenceQuote: PORT_LINE }),
         doc({ subject: "api", property: "expects.unit", value: "cents", quote: "In cents.", evidence: "src/a.ts:1" }),
         doc({ subject: ".#vitest", property: "version", value: "4", quote: "vitest 4", reason: "package.json says ^5.1.2" }),
+        doc({ subject: "@actual-app/sync-server#ACTUAL_DATA_DIR", property: "default", value: "/data", evidence: `${CONFIG}:9` }),
+        // the bug the live run found: `??` never falls back from the default `[]`
+        doc({ file: INDEX, line: 116, subject: "trustedAuthProxies", property: "default", value: "trustedProxies", evidence: `${CONFIG}:172`, evidenceQuote: "default: []," }),
       ],
     });
     expect(lines).toEqual([
-      "`AGENTS.md:3` names the script `lint`, but `package.json:5` has no such script. I open no PR for this.",
-      "`AGENTS.md:3` says there is no script `test`, but `package.json:6` has it. I open no PR for this.",
-      "`AGENTS.md:3` says `src/a.ts` does not exist, but it does. I open no PR for this.",
-      `\`AGENTS.md:3\` says sync-server.port default is 80 ("Port 80."), but \`${CONFIG}:2\` shows otherwise: "${PORT_LINE}". I open no PR for this.`,
-      '`AGENTS.md:3` expects api unit to be cents ("In cents."), but `src/a.ts:1` shows otherwise. I open no PR for this.',
-      '`AGENTS.md:3` says .#vitest version is 4 ("vitest 4"), but package.json says ^5.1.2. I open no PR for this.',
+      "The docs say there is a script `lint` (`AGENTS.md:3`). The code has no such script (`package.json:5`).",
+      "The docs say there is no script `test` (`AGENTS.md:3`). The code has it (`package.json:6`).",
+      "The docs say `src/a.ts` does not exist (`AGENTS.md:3`). The code has it.",
+      `The docs say sync-server.port default is 80 (\`AGENTS.md:3\`). The code does "${PORT_LINE}" (\`${CONFIG}:2\`).`,
+      "The docs expect api unit to be cents (`AGENTS.md:3`). The code does otherwise (`src/a.ts:1`).",
+      "The docs say vitest 4 (`AGENTS.md:3`). The code disagrees: package.json says ^5.1.2.",
+      `The docs say ACTUAL_DATA_DIR default is /data (\`AGENTS.md:3\`). The code does otherwise (\`${CONFIG}:9\`).`,
+      `The docs say trustedAuthProxies default is trustedProxies (\`${INDEX}:116\`). The code does "default: []," (\`${CONFIG}:172\`).`,
     ]);
+  });
+
+  it("writes onboarding.md and the report without internal ids", () => {
+    const facts = [
+      claim({ subject: "@actual-app/sync-server#ACTUAL_DATA_DIR", property: "default", value: "/data" }),
+      claim({ subject: ".#node", property: "version", value: ">=22" }),
+      claim({ subject: "C# client", property: "rule", value: "none" }),
+    ];
+    const text = onboardingMarkdown({ ...NO_CLAIMS, onboarding: facts.map((c) => ({ ...c, repo: "actual" })) });
+    expect(text).toContain("Checked claims only: they were checked by an AI and by plain code");
+    expect(text).not.toContain("Verified claims");
+    expect(text).toContain("- ACTUAL_DATA_DIR · default: /data (");
+    expect(text).toContain("- node · version: >=22 (");
+    expect(text).toContain("- C# client · rule: none (");
+    expect(text).not.toContain("@actual-app/sync-server#");
+    expect(text).not.toContain(".#");
+  });
+
+  it("finds a package of an object-form `workspaces`, as actual's root package.json has", () => {
+    const dir = tempDir();
+    mkdirSync(join(dir, "packages/desktop-client"), { recursive: true });
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "actual", workspaces: { packages: ["packages/*"] } }, null, 2));
+    writeFileSync(join(dir, "packages/desktop-client/package.json"), JSON.stringify({ name: "@actual-app/web", scripts: { e2e: "playwright test" } }, null, 2));
+    expect(checkPlain(dir, { subject: "@actual-app/web#e2e", property: "script", value: "true", file: "AGENTS.md", line: 1, quote: "e2e" })).toEqual({
+      verdict: "verified",
+      reason: "package.json has script e2e",
+    });
+  });
+
+  it("names every file that has a missing path's name, in a fixed order", () => {
+    const dir = tempDir();
+    for (const file of ["a.ts", "a.md"]) writeFileSync(join(dir, file), "");
+    expect(checkPlain(dir, { subject: "a.js", property: "exists", value: "true", file: "README.md", line: 1, quote: "a.js" }).evidence).toBe("a.md, a.ts");
+  });
+
+  it("tells the Verifier to be unsure about behaviour it has not read, and runs it on Sonnet", () => {
+    const prompt = verifierPrompt([]);
+    expect(prompt).toContain("depends on how a library or another file behaves");
+    expect(prompt).toContain("answer `unsure` unless you have read the code that proves it");
+    expect(modelFor(DEFAULT_CONFIG, "verifier")).toEqual({ profile: "claude-plan", model: "claude-sonnet-5-5" });
+    expect(modelFor(DEFAULT_CONFIG, "mapper")).toEqual({ profile: "claude-plan", model: "claude-haiku-5-5" });
   });
 
   it("cuts a long quote to what is needed", () => {
@@ -678,8 +748,9 @@ repos:
       // README node version vs package.json; README cart.total was never refuted, so it is not one
       expect(report.facts.claims.contradictions).toHaveLength(1);
       expect(report.main).toContain("## For you to decide");
-      expect(report.main).toContain("- `README.md:2` says Node >=18, but `package.json:4` needs >=22. I open no PR for this.");
-      expect(report.main).toContain("- `README.md:4` points to `src/ghost.ts`, which does not exist. I open no PR for this.");
+      expect(report.main).toContain("- The docs say Node >=18 (`README.md:2`). The code needs >=22 (`package.json:4`).");
+      expect(report.main).toContain("- The docs say `src/ghost.ts` exists (`README.md:4`). The code has no such file.");
+      expect(report.main).toContain("I open no PR for these.");
       expect(report.main).not.toContain("Cart totals are stored in dollars.");
       expect(report.json.facts.claims.checked).toBe(6);
       expect(report.json.facts.claims.verified).toBe(1);

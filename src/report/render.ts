@@ -254,7 +254,7 @@ function needsYou(facts: NightFacts): string[] {
 }
 
 /** One line per fix, refuted doc claim or conflict left for a human: why, what could be done, and any closed PR. */
-function decisionItems(facts: NightFacts): string[] {
+function decisionItems(facts: NightFacts): { items: string[]; footer: string[] } {
   const fixDecisions = facts.fixJobs.flatMap((job) => {
     if (job.decision === undefined) return [];
     const where = job.file === undefined ? "" : ` (${job.file})`;
@@ -262,7 +262,9 @@ function decisionItems(facts: NightFacts): string[] {
     const pr = job.prNumber === undefined ? "No PR." : `I closed ${prRef(job)}.`;
     return [`**${issueName(job)}**${where}: ${job.decision.reason} Options: ${options} ${pr}`];
   });
-  return [...fixDecisions, ...claimDecisions(facts.claims)];
+  const claims = claimDecisions(facts.claims);
+  // said once under the list, not on every line
+  return { items: [...fixDecisions, ...claims], footer: claims.length === 0 ? [] : ["", "I open no PR for these."] };
 }
 
 const cell = (value: string | number | undefined): string => {
@@ -292,11 +294,12 @@ function details(facts: NightFacts, events: readonly Timed[], wrong: readonly st
       for (const job of stories) out.push(`- **${issueName(job)}** (${prRef(job)}): ${job.gateStory}.`);
     }
   }
-  if (facts.claims.checked > 0 || facts.claims.contradictions.length > 0 || facts.claims.wrong.length > 0) {
+  if (facts.claims.checked > 0 || facts.claims.contradictions.length > 0 || facts.claims.brokenLinks.length > 0 || facts.claims.wrong.length > 0) {
     out.push("", "### Map and verification", "");
     out.push(
       `- Claims checked: ${facts.claims.checked} (${facts.claims.verified} verified, ${facts.claims.unverified.length} unverified)`,
       `- Contradictions: ${facts.claims.contradictions.length}`,
+      `- Dead links in docs: ${facts.claims.brokenLinks.length}`,
       `- Earlier claims proved wrong: ${facts.claims.wrong.length}`,
     );
     for (const c of facts.claims.unverified) {
@@ -305,8 +308,8 @@ function details(facts: NightFacts, events: readonly Timed[], wrong: readonly st
   }
   out.push("", "### Timeline", "");
   out.push(...(events.length === 0 ? ["Nothing unusual."] : events.map((e) => `- ${e.text}`)));
-  const decisions = decisionItems(facts);
-  if (decisions.length > MAX_LIST) out.push("", "### Everything for you to decide", "", ...decisions.map((d) => `- ${d}`));
+  const { items: decisions, footer } = decisionItems(facts);
+  if (decisions.length > MAX_LIST) out.push("", "### Everything for you to decide", "", ...decisions.map((d) => `- ${d}`), ...footer);
   if (wrong.length > MAX_LIST) out.push("", "### Everything that went wrong", "", ...wrong.map((w) => `- ${w}`));
   out.push("", "### Run facts", "");
   const runs = facts.durableRuns.map((r) => `\`${r.runId}\` (${r.status})`).join(", ");
@@ -336,7 +339,7 @@ export function renderReport(facts: NightFacts, options: RenderOptions): Morning
   const events = timeline(facts, tz);
   const wrong = wrongItems(facts, tz);
   const tried = facts.fixJobs.some((j) => j.tried);
-  const decisions = decisionItems(facts);
+  const { items: decisions, footer } = decisionItems(facts);
   const allPassed = tried && decisions.length === 0 && wrong.length === 0;
   const wrongShown =
     wrong.length > 0
@@ -359,7 +362,7 @@ export function renderReport(facts: NightFacts, options: RenderOptions): Morning
     "",
     ...(decisions.length === 0
       ? []
-      : ["## For you to decide", "", ...list(decisions, MAX_LIST, (n) => `…and ${n} more under "Everything for you to decide" below.`).map((d) => `- ${d}`), ""]),
+      : ["## For you to decide", "", ...list(decisions, MAX_LIST, (n) => `…and ${n} more under "Everything for you to decide" below.`).map((d) => `- ${d}`), ...footer, ""]),
     "## Needs you",
     "",
     ...(needs.length === 0 ? [decisions.length === 0 ? "- Nothing. The coffee's all yours." : "- Nothing besides the decisions above."] : needs.map((n) => `- ${n}`)),

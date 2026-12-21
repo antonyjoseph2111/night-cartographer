@@ -115,7 +115,7 @@ export const DEFAULT_CONFIG: NightshiftConfig = {
     agents: {
       fixer: { profile: "claude-plan", model: "claude-sonnet-5-5" },
       mapper: { profile: "claude-plan", model: "claude-haiku-5-5" },
-      verifier: { profile: "claude-plan", model: "claude-haiku-5-5" },
+      verifier: { profile: "claude-plan", model: "claude-sonnet-5-5" },
       reporter: { profile: "claude-plan", model: "claude-haiku-5-5" },
     },
     fallback: { profile: "google", model: "gemini-3.8-flash" },

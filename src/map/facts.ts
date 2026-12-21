@@ -4,6 +4,8 @@ import { selectNight } from "../report/facts.js";
 import { dropLinkTargets, trimLeadingSlashes, trimTrailingSlashes } from "../sonar/strings.js";
 import type { CheckedClaim } from "./claims.js";
 import { claimKey, crossCheck, pairKey, sideKey, type Contradiction } from "./crosscheck.js";
+import type { BrokenLink } from "./links.js";
+import { opposite, precedenceClashes, statedPrecedence } from "./precedence.js";
 
 /** The claims one finished map job left in the run log. */
 export interface ClaimRecord {
@@ -58,6 +60,7 @@ export interface RepoContradiction extends Contradiction {
 }
 
 export type RepoClaim = CheckedClaim & { readonly repo: string };
+export type RepoLink = BrokenLink & { readonly repo: string };
 
 export interface ClaimFacts {
   readonly checked: number;
@@ -66,12 +69,31 @@ export interface ClaimFacts {
   readonly contradictions: readonly RepoContradiction[];
   /** Every doc claim of the newest maps that was refuted. */
   readonly refutedDocs: readonly RepoClaim[];
+  /** The dead links of the newest check of every doc. */
+  readonly brokenLinks: readonly RepoLink[];
   readonly wrong: readonly WrongClaim[];
   /** Verified claims of the newest maps, for onboarding.md. */
   readonly onboarding: readonly RepoClaim[];
 }
 
-export const NO_CLAIMS: ClaimFacts = { checked: 0, verified: 0, unverified: [], contradictions: [], refutedDocs: [], wrong: [], onboarding: [] };
+export const NO_CLAIMS: ClaimFacts = { checked: 0, verified: 0, unverified: [], contradictions: [], refutedDocs: [], brokenLinks: [], wrong: [], onboarding: [] };
+
+const isLink = (value: unknown): value is BrokenLink => {
+  const link = value as Partial<Record<keyof BrokenLink, unknown>> | null;
+  return typeof link === "object" && link !== null && typeof link.file === "string" && typeof link.path === "string" && typeof link.line === "number";
+};
+
+/** A later check of a doc replaces the earlier one, so a mended link goes away. */
+function newestLinks(lines: readonly RunLogLine[]): RepoLink[] {
+  const byDoc = new Map<string, RepoLink[]>();
+  for (const line of lines) {
+    if (line.kind !== "step" || line.step !== "links") continue;
+    const { repo, target, links } = line.data ?? {};
+    if (typeof repo !== "string" || typeof target !== "string" || !Array.isArray(links)) continue;
+    byDoc.set(`${repo}\n${target}`, (links as unknown[]).filter(isLink).map((link) => ({ ...link, repo })));
+  }
+  return [...byDoc.values()].flat();
+}
 
 /** Verified pairs the newest answer calls a conflict, while both sides still stand. */
 function conflicts(lines: readonly RunLogLine[], latest: readonly ClaimRecord[]): RepoContradiction[] {
@@ -117,17 +139,23 @@ export function claimFacts(all: readonly RunLogLine[], night?: string): ClaimFac
 
   const known = latest.flatMap((r) => r.claims.map((c) => ({ ...c, repo: r.repo })));
   const refuted = known.filter((c) => c.source === "doc" && c.refuted);
+  const ofRepo = (repo: string) => known.filter((c) => c.repo === repo);
+  const clashes = repos.flatMap((repo) => precedenceClashes(ofRepo(repo)).map((clash) => ({ ...clash, repo })));
+  const contested = new Set(clashes.flatMap(({ repo, contested: claims }) => claims.map((c) => `${repo}\n${sideKey(c)}`)));
+  const clashed = new Set(clashes.map((c) => `${c.repo}\n${pairKey(c)}`));
   return {
     checked: claims.length,
     verified: claims.filter((c) => c.status === "verified").length,
     unverified: claims.filter((c) => c.status !== "verified"),
     contradictions: [
-      ...repos.flatMap((repo) => crossCheck(known.filter((c) => c.repo === repo)).map((c) => ({ ...c, repo }))),
-      ...conflicts(all, latest),
+      ...repos.flatMap((repo) => crossCheck(ofRepo(repo)).map((c) => ({ ...c, repo }))),
+      ...clashes.map(({ repo, a, b }) => ({ repo, subject: a.subject, property: a.property, a, b })),
+      ...conflicts(all, latest).filter((c) => !clashed.has(`${c.repo}\n${pairKey(c)}`)),
     ],
     refutedDocs: [...new Map(refuted.map((c) => [`${c.repo}\n${sideKey(c)}`, c])).values()],
+    brokenLinks: newestLinks(all),
     wrong,
-    onboarding: known.filter((c) => c.status === "verified"),
+    onboarding: known.filter((c) => c.status === "verified" && !contested.has(`${c.repo}\n${sideKey(c)}`)),
   };
 }
 
@@ -147,65 +175,95 @@ export function excerpt(quote: string, value: string, max = 60): string {
   return `${from > 0 ? "…" : ""}${line.slice(from, from + max).trim()}${from + max < line.length ? "…" : ""}`;
 }
 
-/** `name` of a `<package>#<name>` subject. */
-const nameIn = (subject: string): string => flat(subject.slice(subject.lastIndexOf("#") + 1));
+/** A subject as a person says it: without the `.#` or `@scope/pkg#` it is filed under. */
+function nameIn(subject: string): string {
+  const at = subject.lastIndexOf("#");
+  const prefix = subject.slice(0, Math.max(0, at));
+  // "C# projects" is prose, not a prefix
+  const filed = at > 0 && !prefix.includes(" ") && !" ".includes(subject[at + 1] ?? " ");
+  return flat(filed ? subject.slice(at + 1) : subject);
+}
 
 const RUNTIMES: Readonly<Record<string, string>> = { node: "Node", yarn: "Yarn", package: "version" };
 const versionOf = (claim: CheckedClaim): string => `${RUNTIMES[nameIn(claim.subject)] ?? nameIn(claim.subject)} ${flat(claim.value)}`;
 
-/** "says cart.total unit is", or "expects cart.total unit to be" for what a module relies on. */
-const says = ({ subject, property }: CheckedClaim): string =>
-  property.startsWith("expects.") ? `expects ${flat(subject)} ${flat(property.slice("expects.".length))} to be` : `says ${flat(subject)} ${flat(property)} is`;
+/** A claim as a phrase: "port default is 5006". A precedence value is already a sentence. */
+function phrase(claim: CheckedClaim): string {
+  const { subject, property, value } = claim;
+  if (property === "precedence") return flat(value);
+  if (property === "version") return versionOf(claim);
+  if (property.startsWith("expects.")) return `${nameIn(subject)} ${flat(property.slice("expects.".length))} to be ${flat(value)}`;
+  return `${nameIn(subject)} ${flat(property)} is ${flat(value)}`;
+}
 
-const quoted = (quote: string | undefined, value: string): string => (quote === undefined ? "" : `"${excerpt(quote, value)}"`);
+/** A line of code or doc, as it stands. */
+const shown = (quote: string, value: string, max?: number): string => `"${excerpt(quote, value, max)}"`;
 
-const NO_PR = "I open no PR for this.";
+/** An order of precedence sits anywhere in its sentence, so that sentence is shown nearly whole. */
+const ORDER_QUOTE = 160;
+
+const subjectOf = (claim: CheckedClaim): string => (claim.source === "doc" ? "The docs" : "The code");
+
+/** "The docs say X (file:line)." */
+function statement(claim: CheckedClaim, says: string, at = cite(claim)): string {
+  const verb = claim.property.startsWith("expects.") ? "expect" : "say";
+  return `${subjectOf(claim)} ${verb}${claim.source === "doc" ? "" : "s"} ${says} (${at}).`;
+}
 
 export function contradictionText({ a, b }: Contradiction): string {
-  if (a.property === "version" && b.source === "code") {
-    const verb = nameIn(a.subject) === "package" ? "says" : "needs";
-    return `${cite(a)} says ${versionOf(a)}, but ${cite(b)} ${verb} ${flat(b.value)}. ${NO_PR}`;
+  // Which side is right is not settled, so neither is put as what the code does
+  if (opposite(statedPrecedence(a), statedPrecedence(b))) {
+    const second = b.source === "doc" ? `The docs also say ${shown(b.quote, b.value, ORDER_QUOTE)}` : `My reading of the code is "${flat(b.value)}"`;
+    return `${statement(a, shown(a.quote, a.value, ORDER_QUOTE))} ${second} (${cite(b)}). These are opposite orders of precedence, so one is wrong.`;
   }
-  const other = b.property.startsWith("expects.") ? "expects" : "says";
-  return `${cite(a)} ${says(a)} ${flat(a.value)} (${quoted(a.quote, a.value)}), but ${cite(b)} ${other} ${flat(b.value)} (${quoted(b.quote, b.value)}). ${NO_PR}`;
+  if (b.source === "code" && a.property === "version") {
+    const verb = nameIn(a.subject) === "package" ? "says" : "needs";
+    return `${statement(a, versionOf(a))} The code ${verb} ${flat(b.value)} (${cite(b)}).`;
+  }
+  return `${statement(a, phrase(a))} ${a.source === "doc" ? "The code" : "Elsewhere the code"} does ${shown(b.quote, b.value)} (${cite(b)}).`;
 }
 
 /** What is wrong with a refuted doc claim that has no verified claim to set against it. */
 function whatIsWrong(claim: CheckedClaim): string {
   const { subject, property, value, evidence } = claim;
-  const at = cite(claim);
+  const where = `\`${evidence ?? "package.json"}\``;
   if (property === "exists") {
     const path = `\`${flat(trimLeadingSlashes(trimTrailingSlashes(subject)))}\``;
-    if (value === "false") return `${at} says ${path} does not exist, but it does.`;
-    return `${at} points to ${path}, which does not exist${evidence === undefined ? "" : `; there is \`${evidence}\` instead`}.`;
+    if (value === "false") return `${statement(claim, `${path} does not exist`)} The code has it.`;
+    const instead = evidence === undefined ? "" : `; it has \`${evidence}\` instead`;
+    return `${statement(claim, `${path} exists`)} The code has no such file${instead}.`;
   }
   if (property === "script") {
-    const where = `\`${evidence ?? "package.json"}\``;
     const script = `\`${nameIn(subject)}\``;
-    return value === "false" ? `${at} says there is no script ${script}, but ${where} has it.` : `${at} names the script ${script}, but ${where} has no such script.`;
+    if (value === "false") return `${statement(claim, `there is no script ${script}`)} The code has it (${where}).`;
+    return `${statement(claim, `there is a script ${script}`)} The code has no such script (${where}).`;
   }
-  const said = `${at} ${says(claim)} ${flat(value)} (${quoted(claim.quote, value)})`;
-  if (property === "version" || evidence === undefined) return `${said}, but ${flat(claim.reason)}.`;
-  const shown = claim.evidenceQuote === undefined ? "" : `: ${quoted(claim.evidenceQuote, value)}`;
-  return `${said}, but \`${evidence}\` shows otherwise${shown}.`;
+  const said = statement(claim, phrase(claim));
+  if (property === "version" || evidence === undefined) return `${said} The code disagrees: ${flat(claim.reason)}.`;
+  return claim.evidenceQuote === undefined ? `${said} The code does otherwise (${where}).` : `${said} The code does ${shown(claim.evidenceQuote, value)} (${where}).`;
 }
 
-/** What is left for a human about the claims: every refuted doc claim once, then the other conflicts. */
-export function claimDecisions({ contradictions, refutedDocs }: ClaimFacts): string[] {
+const linkText = ({ file, line, path, found }: BrokenLink): string =>
+  `The docs link to \`${path}\` (\`${file}:${line}\`). The code has no such file${found === undefined ? "" : `; it has \`${found}\` instead`}.`;
+
+/** What is left for a human about the claims: every refuted doc claim once, dead links, then other conflicts. */
+export function claimDecisions({ contradictions, refutedDocs, brokenLinks }: ClaimFacts): string[] {
   const refuted = contradictions.filter((c) => c.a.refuted);
   const paired = new Set(refuted.map((c) => `${c.repo}\n${sideKey(c.a)}`));
   return [
     ...refuted.map(contradictionText),
-    ...refutedDocs.filter((c) => !paired.has(`${c.repo}\n${sideKey(c)}`)).map((c) => `${whatIsWrong(c)} ${NO_PR}`),
+    ...refutedDocs.filter((c) => !paired.has(`${c.repo}\n${sideKey(c)}`)).map(whatIsWrong),
+    ...brokenLinks.map(linkText),
     ...contradictions.filter((c) => !c.a.refuted).map(contradictionText),
   ];
 }
 
 /** A claim in words: "src/a.ts exists", never "exists = true". */
 export function factText({ subject, property, value }: CheckedClaim): string {
-  if (property === "exists") return `${flat(subject)} ${value === "false" ? "is absent" : "exists"}`;
-  if (property === "script") return `${flat(subject)} ${value === "false" ? "is not a script" : "is a script"}`;
-  return `${flat(subject)} · ${flat(property)} = ${flat(value)}`;
+  const name = nameIn(subject);
+  if (property === "exists") return `${name} ${value === "false" ? "is absent" : "exists"}`;
+  if (property === "script") return `${name} ${value === "false" ? "is not a script" : "is a script"}`;
+  return `${name} · ${flat(property)} = ${flat(value)}`;
 }
 
 export const wrongClaimText = ({ was, now }: WrongClaim): string =>
@@ -233,18 +291,18 @@ function plainLine(claims: readonly CheckedClaim[]): string[] {
 
 const isPlainPath = (claim: CheckedClaim): boolean => claim.property === "exists" || claim.property === "script";
 
-/** onboarding.md: verified claims only, each with the line it comes from. */
+/** onboarding.md: the claims that passed their check, each with the line it comes from. */
 export function onboardingMarkdown(facts: ClaimFacts): string {
-  const out = ["# Onboarding", "", "Verified claims only. Each one cites the line it comes from."];
+  const out = ["# Onboarding", "", "Checked claims only: they were checked by an AI and by plain code, not by a person. Each one cites the line it comes from."];
   for (const repo of [...new Set(facts.onboarding.map((c) => c.repo))]) {
     const claims = facts.onboarding.filter((c) => c.repo === repo);
     for (const file of [...new Set(claims.map((c) => c.file))]) {
       out.push("", `## ${repo}: ${file}`, "");
       const section = claims.filter((x) => x.file === file);
-      for (const c of section.filter((x) => !isPlainPath(x))) out.push(`- ${flat(c.subject)} · ${flat(c.property)}: ${flat(c.value)} (${cite(c)})`);
+      for (const c of section.filter((x) => !isPlainPath(x))) out.push(`- ${nameIn(c.subject)} · ${flat(c.property)}: ${flat(c.value)} (${cite(c)})`);
       out.push(...plainLine(section.filter(isPlainPath)));
     }
   }
-  if (facts.onboarding.length === 0) out.push("", "Nothing verified yet.");
+  if (facts.onboarding.length === 0) out.push("", "No checked claims yet.");
   return `${out.join("\n")}\n`;
 }

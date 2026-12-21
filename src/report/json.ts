@@ -149,6 +149,7 @@ export interface MorningReportClaimsJson {
   readonly unverifiedCount: number;
   readonly unverified: readonly MorningReportClaimJson[];
   readonly contradictions: readonly MorningReportContradictionJson[];
+  readonly brokenLinks: readonly { readonly repo: string; readonly file: string; readonly line: number; readonly link: string; readonly path: string; readonly found: string | null }[];
   readonly wrong: readonly MorningReportWrongClaimJson[];
 }
 
@@ -350,6 +351,7 @@ function serializeClaims(claims: ClaimFacts): MorningReportClaimsJson {
     unverifiedCount: claims.unverified.length,
     unverified: claims.unverified.map(serializeClaim),
     contradictions: claims.contradictions.map(serializeContradiction),
+    brokenLinks: claims.brokenLinks.map(({ repo, file, line, link, path, found }) => ({ repo, file, line, link, path, found: strOrNull(found) })),
     wrong: claims.wrong.map(serializeWrongClaim),
   };
 }

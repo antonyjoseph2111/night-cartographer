@@ -87,7 +87,7 @@ export function parseClaims(text: string | null): { claims: Claim[]; dropped: nu
 }
 
 /** `path` under `root`, or undefined when it (or a symlink in it) leads outside. */
-function inside(root: string, path: string): string | undefined {
+export function inside(root: string, path: string): string | undefined {
   const full = resolve(root, path);
   if (!existsSync(full)) return undefined;
   const rel = relative(realpathSync(root), realpathSync(full));
@@ -129,14 +129,20 @@ function readPackage(dir: string): Record<string, unknown> | undefined {
   }
 }
 
+/** `workspaces`, written as a list or as `{ "packages": [...] }`. */
+function workspacePatterns(top: Record<string, unknown> | undefined): string[] {
+  const workspaces = top?.["workspaces"];
+  const listed = isRecord(workspaces) ? workspaces["packages"] : workspaces;
+  return Array.isArray(listed) ? listed.filter((p): p is string => typeof p === "string") : [];
+}
+
 /** The directory of a package given as `.`, a directory or a workspace name. */
 function packageDir(root: string, name: string): string | undefined {
   if (name === ".") return root;
   const direct = inside(root, name);
   if (direct !== undefined && existsSync(join(direct, "package.json"))) return direct;
   const top = readPackage(root);
-  const listed = Array.isArray(top?.["workspaces"]) ? (top["workspaces"] as unknown[]) : [];
-  const patterns = listed.filter((p): p is string => typeof p === "string");
+  const patterns = workspacePatterns(top);
   const dirs = patterns.flatMap((pattern) => {
     if (!pattern.endsWith("/*")) return [join(root, pattern)];
     const parent = join(root, pattern.slice(0, -2));
@@ -177,14 +183,14 @@ function declaredVersion(root: string, dir: string, name: string): (Citation & {
 }
 
 /** Files beside a missing `path` with its name and another extension. */
-function otherExtensions(root: string, path: string): string[] {
+export function otherExtensions(root: string, path: string): string[] {
   const extension = extname(path);
   const dir = inside(root, dirname(path));
   if (extension === "" || dir === undefined || !statSync(dir).isDirectory()) return [];
   const name = basename(path, extension);
   return readdirSync(dir)
     .filter((entry) => basename(entry, extname(entry)) === name && extname(entry) !== "")
-    .sort()
+    .sort((a, b) => a.localeCompare(b))
     .map((entry) => join(dirname(path), entry));
 }
 
