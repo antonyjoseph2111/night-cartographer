@@ -45,6 +45,9 @@ import { latest, withRunLog } from "./run-log.js";
 export const SONAR_SWEEP_TYPE = "sonar-sweep";
 export const SONAR_FIX_TYPE = "sonar-fix";
 
+/** Starts the hold reason of every job stopped by the night's deadline. */
+export const NIGHT_OVER_REASON = "night window over";
+
 /** Marks nightshift's closing comment, so a restarted job never posts it twice. */
 export const REJECTED_MARKER = "<!-- nightshift:rejected-by-gate -->";
 
@@ -55,18 +58,29 @@ export const safeId = (value: string): string => value.replace(/[^A-Za-z0-9._-]/
 
 export const branchFor = (issueKey: string): string => `nightshift/sonar-${safeId(issueKey)}`;
 
-export const sweepJob = (repo: string, night: string): Job => ({
+/** The `n`th sweep of a repo in a night; the first keeps the plain id, so a restart does not repeat it. */
+export const sweepJob = (repo: string, night: string, n = 1): Job => ({
   type: SONAR_SWEEP_TYPE,
   repo,
-  step_id: `sonar-sweep:${repo}:${night}`,
+  step_id: `sonar-sweep:${repo}:${night}${n === 1 ? "" : `:${n}`}`,
   payload: {},
 });
+
+/** The next sweep of a repo in a night, with an id no job in `jobIds` has. */
+export function nextSweepJob(repo: string, night: string, jobIds: readonly string[]): Job {
+  const taken = new Set(jobIds);
+  let n = 1;
+  while (taken.has(sweepJob(repo, night, n).step_id)) n++;
+  return sweepJob(repo, night, n);
+}
+
+const fixJobId = (repo: string, issueKey: string): string => `sonar-fix:${repo}:${issueKey}`;
 
 /** One fix job per (repo, issue key): the queue dedupes on the step id, so a re-sweep never adds a second. */
 export const fixJob = (repo: string, issue: SonarIssue): Job => ({
   type: SONAR_FIX_TYPE,
   repo,
-  step_id: `sonar-fix:${repo}:${issue.key}`,
+  step_id: fixJobId(repo, issue.key),
   payload: { issue: JSON.parse(JSON.stringify(issue)) as JsonObject },
 });
 
@@ -82,6 +96,10 @@ export interface GatekeeperDeps {
   readonly fallbackBudget?: TirionBudget;
   readonly inFlight?: InFlightPrTracker;
   readonly enqueue: (job: Job) => { readonly deduped: boolean };
+  /** Ids of every job ever queued, whatever became of it; a sweep passes over those issues. */
+  readonly attempted?: () => ReadonlySet<string>;
+  /** In a night run: a job picked up from `deadline` on starts no Tirion run and waits until `resumeAt`. */
+  readonly nightEnd?: { readonly deadline: number; readonly resumeAt: number };
   readonly tirionBin?: string;
   readonly tirionRunner?: TirionRunner;
   readonly gatePoll?: PrGateOptions;
@@ -231,6 +249,9 @@ export function sonarFixSteps(job: Job, context: JobContext, deps: GatekeeperDep
     stepId: `fix-${round}`,
     run: async ({ stepId, idempotencyKey, priorResults = {} }) => {
       if (!shouldRun(priorResults, round)) return SKIPPED(round);
+      if (deps.nightEnd !== undefined && context.now >= deps.nightEnd.deadline) {
+        throw new StepParked(`${NIGHT_OVER_REASON}; ${stepId} not started`, deps.nightEnd.resumeAt, NIGHT_OVER_REASON, false);
+      }
       mkdirSync(stateDir, { recursive: true });
       // The round's starting commit, kept across restarts so compensation can return to it.
       const baseFile = stateFile(idempotencyKey, "base");
@@ -500,7 +521,9 @@ export function sonarSweepSteps(job: Job, deps: GatekeeperDeps): SagaStep[] {
     stepId: "sweep",
     run: async () => {
       const snapshot = await deps.sonar().sweep(repo.sonarProjectKey);
-      const picked = topIssues(snapshot, deps.config.sonarFix.topIssues);
+      const attempted = deps.attempted?.() ?? new Set<string>();
+      const fresh = snapshot.issues.filter((issue) => !attempted.has(fixJobId(repo.name, issue.key)));
+      const picked = topIssues({ issues: fresh }, deps.config.sonarFix.topIssues);
       let enqueued = 0;
       for (const issue of picked) if (!deps.enqueue(fixJob(repo.name, issue)).deduped) enqueued++;
       deps.log?.(

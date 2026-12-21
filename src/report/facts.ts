@@ -31,6 +31,8 @@ export interface FixJob {
   readonly error: string | undefined;
   /** Set when the job's last word in the log is a wait (usage limit or hold). */
   readonly waiting: { readonly kind: "limited" | "held"; readonly until: number | undefined; readonly reason: string } | undefined;
+  /** Set when the night ended with the job still in the queue: not a failure, it carries on another night. */
+  readonly notFinished?: { readonly reason: string; readonly until: number | undefined };
 }
 
 export interface Restart {
@@ -140,7 +142,21 @@ export function selectNight(lines: readonly RunLogLine[], night?: string): { nig
   return { night: chosen, lines: first < 0 ? [] : lines.slice(first) };
 }
 
-function fixJobFacts(jobId: string, lines: readonly RunLogLine[]): FixJob {
+/** Jobs the last `night-end` line left in the queue, unless the log shows them running again after it. */
+function notFinishedFacts(lines: readonly RunLogLine[]): Map<string, NonNullable<FixJob["notFinished"]>> {
+  const found = new Map<string, NonNullable<FixJob["notFinished"]>>();
+  for (const line of lines) {
+    if (line.kind === "night-end") {
+      found.clear();
+      for (const job of line.notFinished) found.set(job.jobId, { reason: job.reason, until: job.until === undefined ? undefined : time(job.until) });
+    } else if (line.kind === "step" || line.kind === "job-outcome") {
+      found.delete(line.jobId);
+    }
+  }
+  return found;
+}
+
+function fixJobFacts(jobId: string, lines: readonly RunLogLine[], notFinished: FixJob["notFinished"]): FixJob {
   const steps = lines.filter((l): l is RunLogEvent => isStep(l) && l.jobId === jobId);
   const outcomes = lines.filter((l): l is Extract<WorkerLogEvent, { kind: "job-outcome" }> => l.kind === "job-outcome" && l.jobId === jobId);
   const data = (key: string): JsonValue | undefined => steps.map((s) => obj(s.data)[key]).filter((v) => v !== undefined).at(-1);
@@ -181,6 +197,7 @@ function fixJobFacts(jobId: string, lines: readonly RunLogLine[]): FixJob {
     gates,
     error: lastOutcome?.outcome === "failed" ? lastOutcome.reason : undefined,
     waiting,
+    ...(notFinished === undefined ? {} : { notFinished }),
   };
 }
 
@@ -284,7 +301,8 @@ export function nightFacts(all: readonly RunLogLine[], options: { night?: string
   const { night, lines } = selectNight(all, options.night);
   const steps = lines.filter((line) => isStep(line));
   const outcomes = lines.filter((l): l is Extract<WorkerLogEvent, { kind: "job-outcome" }> => l.kind === "job-outcome");
-  const jobIds = [...new Set([...steps.map((s) => s.jobId), ...outcomes.map((o) => o.jobId)])];
+  const notFinished = notFinishedFacts(lines);
+  const jobIds = [...new Set([...steps.map((s) => s.jobId), ...outcomes.map((o) => o.jobId), ...notFinished.keys()])];
   const budgetLine = lines.filter((l) => l.kind === "worker-start" || l.kind === "worker-end").at(-1);
   const runs = new Map<string, string>();
   for (const l of lines) if (l.kind === "durable-run") runs.set(l.runId, l.status);
@@ -294,7 +312,7 @@ export function nightFacts(all: readonly RunLogLine[], options: { night?: string
     start: lines.length === 0 ? undefined : time(lines[0]?.at ?? ""),
     end: lines.length === 0 ? undefined : time(lines.at(-1)?.at ?? ""),
     ...ending(lines),
-    fixJobs: jobIds.filter((id) => isFixJob(id)).map((id) => fixJobFacts(id, lines)),
+    fixJobs: jobIds.filter((id) => isFixJob(id)).map((id) => fixJobFacts(id, lines, notFinished.get(id))),
     sweeps: steps
       .filter((s) => s.step === "sweep" && s.outcome !== "failed" && s.outcome !== "parked")
       .map((s) => ({

@@ -62,6 +62,7 @@ Both files are generated deterministically from the same `NightFacts` parsed out
 - `gates`: `{ at: number, atIso: string, round: number, status: string, failing: string[], newIssues: number }[]`
 - `error`: `string | null`
 - `waiting`: `{ kind: "limited" | "held", until: number | null, untilIso: string | null, reason: string } | null`
+- `notFinished`: `{ reason: string, until: number | null, untilIso: string | null } | null`, set when the night ended with the job still in the queue (not a failure)
 
 ### `Restart`
 

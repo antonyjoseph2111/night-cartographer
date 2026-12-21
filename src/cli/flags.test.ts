@@ -51,6 +51,18 @@ describe("parseWorkerArgs", () => {
   });
 });
 
+describe("--run-hours", () => {
+  it("takes a number of hours up to a day", () => {
+    expect(parseWorkerArgs(["--data", "d", "--run-hours", "7"]).runHours).toBe(7);
+    expect(parseWorkerArgs(["--data", "d", "--run-hours", "0.5"]).runHours).toBe(0.5);
+    for (const bad of ["0", "-1", "x", "25"]) expect(() => parseWorkerArgs(["--data", "d", "--run-hours", bad])).toThrow("--run-hours must be");
+  });
+
+  it("does not combine with --exit-when-idle", () => {
+    expect(() => parseWorkerArgs(["--data", "d", "--run-hours", "7", "--exit-when-idle"])).toThrow("cannot be combined");
+  });
+});
+
 describe("parseRunCheckArgs", () => {
   it("needs --data and --job", () => {
     expect(parseRunCheckArgs(["--data", "d", "--job", "j"])).toEqual({ dataDir: "d", logPath: "d/effects.jsonl", jobId: "j" });

@@ -56,7 +56,7 @@ export interface GitContext {
 
 const IDENTITY = ["-c", "user.name=nightshift", "-c", "user.email=nightshift@users.noreply.github.com"];
 
-/** Runs git in `cwd`; throws with git's stderr (the token never appears: it is in the environment). */
+/** Runs git in `cwd` (so path arguments must be absolute); throws with git's stderr (the token never appears: it is in the environment). */
 export async function git(cwd: string, args: readonly string[], context?: GitContext): Promise<string> {
   const env = { ...tirionEnv(process.env), GIT_TERMINAL_PROMPT: "0", ...(context ? gitAuthEnv(context.remoteUrl, context.token) : {}) };
   const result = await runCommand(gitBin(), ["-C", cwd, ...args], {
@@ -136,7 +136,7 @@ export async function ensureBaseCheckout(
 ): Promise<{ installed: boolean }> {
   if (!existsSync(join(basePath, ".git"))) {
     mkdirSync(dirname(basePath), { recursive: true });
-    await git(dirname(basePath), ["clone", "--quiet", "--branch", defaultBranch, context.remoteUrl, basePath], context);
+    await git(dirname(basePath), ["clone", "--quiet", "--branch", defaultBranch, context.remoteUrl, resolve(basePath)], context);
   } else {
     await git(basePath, ["fetch", "--quiet", "origin", `+refs/heads/${defaultBranch}:refs/remotes/origin/${defaultBranch}`], context);
     await git(basePath, ["checkout", "--quiet", "-B", defaultBranch, `origin/${defaultBranch}`]);
@@ -206,7 +206,7 @@ export async function changedFilesBetween(worktree: string, baseRef: string): Pr
 export async function ensureClone(clonePath: string, defaultBranch: string, context: GitContext): Promise<void> {
   if (!existsSync(join(clonePath, ".git"))) {
     mkdirSync(dirname(clonePath), { recursive: true });
-    await git(dirname(clonePath), ["clone", "--quiet", "--no-checkout", context.remoteUrl, clonePath], context);
+    await git(dirname(clonePath), ["clone", "--quiet", "--no-checkout", context.remoteUrl, resolve(clonePath)], context);
   }
   await git(clonePath, ["fetch", "--quiet", "origin", `+refs/heads/${defaultBranch}:refs/remotes/origin/${defaultBranch}`], context);
 }

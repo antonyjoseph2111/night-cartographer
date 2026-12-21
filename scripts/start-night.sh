@@ -19,6 +19,8 @@ RUN_STORE="${OMEGA_RUN_STORE:-.omega/runs.json}"
 OUTPUT_LOG="${NIGHTSHIFT_OUTPUT_LOG:-$DATA_DIR/worker.out}"
 PID_FILE="${NIGHTSHIFT_PID_FILE:-$DATA_DIR/nightshift.pid}"
 AGENT_FILE="${NIGHTSHIFT_OMEGA_AGENT:-omega.agent.json}"
+# How long the night lasts. Restarting an unfinished night keeps its first deadline ($DATA_DIR/night.json).
+RUN_HOURS="${NIGHTSHIFT_RUN_HOURS:-7}"
 
 mkdir -p "$DATA_DIR" "$(dirname "$OUTPUT_LOG")" "$(dirname "$PID_FILE")" "$(dirname "$RUN_STORE")"
 
@@ -69,7 +71,7 @@ setsid nohup systemd-inhibit \
     --run-store "$RUN_STORE" \
     --sweep all \
     --report \
-    --exit-when-idle \
+    --run-hours "$RUN_HOURS" \
     >> "$OUTPUT_LOG" 2>&1 < /dev/null &
 PID=$!
 echo "$PID" > "$PID_FILE"

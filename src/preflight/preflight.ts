@@ -3,7 +3,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { parseFlags } from "../cli/flags.js";
 import { describeModel, loadNightshiftConfig, type NightshiftConfig, type RepoConfig } from "../config/nightshift.js";
-import { gitAuthEnv, runCommand, runTests, type CommandResult, type TestRun } from "../gatekeeper/git.js";
+import { ensureBaseCheckout, gitAuthEnv, runCommand, runTests, type CommandResult, type TestRun } from "../gatekeeper/git.js";
 import { safeId } from "../gatekeeper/sonar-fix.js";
 import { resolveGitBin } from "../git-bin.js";
 import { GITHUB_API_URL, githubErrorDetail } from "../github/client.js";
@@ -86,6 +86,15 @@ export interface PreflightDeps {
   readonly loadConfig?: (path: string) => NightshiftConfig;
   readonly configExists?: (path: string) => boolean;
   readonly pathExists?: (path: string) => boolean;
+  /** Clones and installs a missing base checkout. */
+  readonly ensureCheckout?: typeof ensureBaseCheckout;
+}
+
+/** `text` without the token, in plain form or as the basic-auth value git is given. */
+export function redactToken(text: string, token: string | undefined): string {
+  if (!token) return text;
+  const basic = Buffer.from(`x-access-token:${token}`).toString("base64");
+  return text.replaceAll(token, "***").replaceAll(basic, "***");
 }
 
 const realGithubFetch: PreflightHttpFetch = (url, init) => fetch(url, init);
@@ -359,6 +368,7 @@ async function checkRepoTests(
   runCmd: NonNullable<PreflightDeps["runCmd"]>,
   runRepoTests: NonNullable<PreflightDeps["runRepoTests"]>,
   pathExists: (path: string) => boolean,
+  ensureCheckout: typeof ensureBaseCheckout,
 ): Promise<PreflightCheck> {
   if (config.repos.length === 0) {
     return { name: "repo-tests", ok: false, detail: "no repos configured in nightshift.yaml" };
@@ -366,15 +376,18 @@ async function checkRepoTests(
   if (!gitBinPath) return { name: "repo-tests", ok: false, detail: "git binary unavailable" };
   const token = env["GITHUB_TOKEN"]?.trim();
   const problems: string[] = [];
+  const created: string[] = [];
   for (const repo of config.repos) {
     const baseCheckout = join(dataDir, "repos", safeId(repo.name));
     const useBaseCheckout =
       repo.installCommand !== undefined || (repo.packages?.length ?? 0) > 0 || pathExists(join(baseCheckout, ".git"));
     if (useBaseCheckout) {
       try {
-        if (!pathExists(join(baseCheckout, ".git"))) {
-          problems.push(`${repo.name}: base checkout missing at ${baseCheckout} (expected ${repo.defaultBranch})`);
-          continue;
+        const missing = !pathExists(join(baseCheckout, ".git"));
+        if (missing) {
+          const install = repo.installCommand === undefined ? undefined : { command: repo.installCommand, timeoutMs: repo.installTimeoutMs };
+          await ensureCheckout(baseCheckout, repo.defaultBranch, { remoteUrl: repo.cloneUrl, token }, install);
+          created.push(repo.name);
         }
         const branchRes = await runCmd(gitBinPath, ["-C", baseCheckout, "rev-parse", "--abbrev-ref", "HEAD"], {
           env: tirionEnv(env as NodeJS.ProcessEnv),
@@ -385,7 +398,7 @@ async function checkRepoTests(
           problems.push(`${repo.name}: base checkout at ${baseCheckout} is on "${branch || "unknown"}", expected ${repo.defaultBranch}`);
           continue;
         }
-        if (repo.installCommand !== undefined) {
+        if (repo.installCommand !== undefined && !missing) {
           const installRes = await runCmd("/bin/sh", ["-c", repo.installCommand], {
             cwd: baseCheckout,
             env: tirionEnv(env as NodeJS.ProcessEnv),
@@ -404,7 +417,7 @@ async function checkRepoTests(
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        problems.push(`${repo.name}: ${token ? message.split(token).join("***") : message}`);
+        problems.push(`${repo.name}: ${redactToken(message, token)}`);
       }
       continue;
     }
@@ -444,7 +457,7 @@ async function checkRepoTests(
   return {
     name: "repo-tests",
     ok: true,
-    detail: `${config.repos.length} repo(s) passed preflight checkout, install, and tests`,
+    detail: `${config.repos.length} repo(s) passed preflight checkout, install, and tests${created.length === 0 ? "" : `; created base checkout for ${created.join(", ")}`}`,
   };
 }
 
@@ -508,7 +521,10 @@ export function formatPreflightReport(checks: readonly PreflightCheck[]): string
   return lines.join("\n");
 }
 
-/** Runs all preflight checks without modifying repositories, GitHub, SonarQube, or Omega stores. */
+/**
+ * Runs all preflight checks without modifying GitHub, SonarQube, or Omega stores. The only thing it
+ * creates is a missing base checkout under the data dir.
+ */
 export async function runPreflight(args: PreflightArgs, deps: PreflightDeps = {}): Promise<PreflightResult> {
   const env = deps.env ?? process.env;
   const runCmd = deps.runCmd ?? runCommand;
@@ -579,6 +595,7 @@ export async function runPreflight(args: PreflightArgs, deps: PreflightDeps = {}
           runCmd,
           runRepoTests,
           deps.pathExists ?? existsSync,
+          deps.ensureCheckout ?? ensureBaseCheckout,
         );
 
   const omegaCheck = checkOmegaHomeWritable(env, deps.homeDir);

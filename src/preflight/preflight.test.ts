@@ -434,13 +434,41 @@ describe("runPreflight", () => {
     expect(ok.ok).toBe(true);
     expect(tested).toEqual([{ dir: baseCheckout, cmd: "corepack yarn workspace @actual-app/sync-server test" }]);
 
-    // Missing base checkout fails
+    // A missing base checkout is created (clone + install), and not installed a second time
+    const installs = () => cmds.filter((c) => c.startsWith("/bin/sh")).length;
+    const installsBefore = installs();
+    const ensured: unknown[] = [];
     const missingBase = await runPreflight(parsePreflightArgs(["--data", dataDir]), {
       ...deps,
       pathExists: () => false,
+      ensureCheckout: async (...args) => {
+        ensured.push(args);
+        return { installed: true };
+      },
     });
-    expect(missingBase.ok).toBe(false);
-    expect(missingBase.checks.find((c) => c.name === "repo-tests")?.detail).toContain("base checkout missing");
+    expect(missingBase.ok).toBe(true);
+    expect(ensured).toEqual([
+      [
+        baseCheckout,
+        "master",
+        { remoteUrl: "https://github.com/antonyjoseph2111/actual.git", token: "secret-gh-token" },
+        { command: "corepack yarn install --immutable", timeoutMs: DEFAULT_INSTALL_TIMEOUT_MS },
+      ],
+    ]);
+    expect(installs()).toBe(installsBefore);
+    expect(missingBase.report).toContain("created base checkout for actual");
+    expect(missingBase.report).not.toContain("secret-gh-token");
+
+    // When creating it fails, the check fails without showing the token in any form
+    const basic = Buffer.from("x-access-token:secret-gh-token").toString("base64");
+    const cloneFails = await runPreflight(parsePreflightArgs(["--data", dataDir]), {
+      ...deps,
+      pathExists: () => false,
+      ensureCheckout: () => Promise.reject(new Error(`git clone failed: secret-gh-token ${basic}`)),
+    });
+    expect(cloneFails.ok).toBe(false);
+    expect(cloneFails.checks.find((c) => c.name === "repo-tests")?.detail).toBe("actual: git clone failed: *** ***");
+    expect(cloneFails.report).not.toContain(basic);
 
     // Wrong branch (e.g. main instead of master) fails
     const wrongBranch = await runPreflight(parsePreflightArgs(["--data", dataDir]), {

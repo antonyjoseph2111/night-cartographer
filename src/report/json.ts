@@ -32,6 +32,11 @@ export interface MorningReportFixJobJson {
     readonly untilIso: string | null;
     readonly reason: string;
   } | null;
+  readonly notFinished: {
+    readonly reason: string;
+    readonly until: number | null;
+    readonly untilIso: string | null;
+  } | null;
 }
 
 export interface MorningReportSweepJson {
@@ -163,6 +168,14 @@ function serializeFixJob(job: FixJob): MorningReportFixJobJson {
             until: numOrNull(job.waiting.until),
             untilIso: isoOrNull(job.waiting.until),
             reason: job.waiting.reason,
+          },
+    notFinished:
+      job.notFinished === undefined
+        ? null
+        : {
+            reason: job.notFinished.reason,
+            until: numOrNull(job.notFinished.until),
+            untilIso: isoOrNull(job.notFinished.until),
           },
   };
 }

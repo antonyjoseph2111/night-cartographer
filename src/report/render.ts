@@ -121,7 +121,12 @@ function shiftBullet(facts: NightFacts, tz: string): string | undefined {
 function timeline(facts: NightFacts, tz: string): Timed[] {
   const t = (ms: number) => formatClock(ms, tz);
   const items: Timed[] = [];
+  // A long night sweeps again and again; a repeat that found nothing new is only in the run facts.
+  const swept = new Set<string>();
   for (const sweep of facts.sweeps) {
+    const repeat = swept.has(sweep.repo);
+    swept.add(sweep.repo);
+    if (repeat && sweep.picked === 0) continue;
     const found = sweep.openIssues === undefined ? "" : `: ${plural(sweep.openIssues, "open issue")}`;
     const picked = sweep.picked === undefined ? "" : `, picked the top ${sweep.picked}`;
     items.push({ at: sweep.at, text: `${t(sweep.at)}: checked SonarQube for ${sweep.repo}${found}${picked}.` });
@@ -197,7 +202,7 @@ function wrongItems(facts: NightFacts, tz: string): string[] {
       items.push(`${name}: SonarQube never gave a verdict on ${prRef(job)} in time. It's open, but unchecked.`);
     } else if (job.error !== undefined) {
       items.push(`${name}: failed outright: ${job.error}`);
-    } else if (job.tried && job.result === undefined && job.waiting === undefined) {
+    } else if (job.tried && job.result === undefined && job.waiting === undefined && job.notFinished === undefined) {
       items.push(`${name}: started but never finished, and the log doesn't say why.`);
     }
   }
@@ -221,7 +226,8 @@ function needsYou(facts: NightFacts): string[] {
   const green = facts.fixJobs.filter((j) => j.result === "passed" && j.prNumber !== undefined);
   const unchecked = facts.fixJobs.filter((j) => (j.result === "gate timeout" || j.result === "gate never answered") && j.prNumber !== undefined);
   const closed = facts.fixJobs.filter((j) => j.result === "rejected by gate" && j.prNumber !== undefined);
-  const waiting = facts.fixJobs.filter((j) => j.waiting !== undefined);
+  const notFinished = facts.fixJobs.filter((j) => j.notFinished !== undefined).length;
+  const waiting = facts.fixJobs.filter((j) => j.waiting !== undefined && j.notFinished === undefined);
   const failed = facts.fixJobs.filter((j) => j.error !== undefined).length + facts.otherJobs.filter((j) => j.outcome === "failed").length;
   if (green.length > 0) items.push(`Review ${plural(green.length, "PR")} with a green gate (I never merge): ${refs(green)}.`);
   if (unchecked.length > 0) items.push(`Check ${refs(unchecked)} by hand: no gate verdict.`);
@@ -230,6 +236,7 @@ function needsYou(facts: NightFacts): string[] {
     const when = waiting.length === 1 ? "it runs" : "they run";
     items.push(`${plural(waiting.length, "fix job is", "fix jobs are")} still waiting in the queue; ${when} when the worker next starts.`);
   }
+  if (notFinished > 0) items.push(`${plural(notFinished, "fix job")} not finished when the night ended (not failed); still in the queue for the next start.`);
   if (failed > 0) items.push(`Decide whether to re-queue the ${plural(failed, "failed job")}.`);
   if (facts.ending === "no sign-off") items.push("Check whether the worker is still running: it never signed off.");
   return items;
@@ -252,7 +259,7 @@ function details(facts: NightFacts, events: readonly Timed[], wrong: readonly st
     for (const job of facts.fixJobs) {
       const gate = job.gates.length === 0 ? undefined : job.gates.map((g) => g.status).join(" → ");
       const displayResult = job.result === "gate timeout" ? "gate never answered" : job.result;
-      const result = displayResult ?? (job.waiting !== undefined ? `waiting (${job.waiting.kind})` : job.error !== undefined ? "failed" : job.tried ? "unfinished" : "not started");
+      const result = displayResult ?? (job.notFinished !== undefined ? `not finished (${job.notFinished.reason})` : job.waiting !== undefined ? `waiting (${job.waiting.kind})` : job.error !== undefined ? "failed" : job.tried ? "unfinished" : "not started");
       const rule = job.message === undefined ? (job.rule ?? job.issueKey) : `${job.rule ?? job.issueKey}: ${job.message}`;
       out.push(`| ${cell(job.repo)} | ${cell(rule)} | ${cell(job.rounds)} | ${cell(gate)} | ${cell(result)} | ${job.prNumber === undefined ? "—" : prRef(job)} |`);
     }
