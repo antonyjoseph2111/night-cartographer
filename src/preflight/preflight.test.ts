@@ -536,5 +536,17 @@ describe("runPreflight", () => {
     });
     expect(badPkgTests.ok).toBe(false);
     expect(badPkgTests.checks.find((c) => c.name === "repo-tests")?.detail).toContain("exited 1");
+
+    // Missing configured docs/modules paths fail preflight
+    const badMapPath = await runPreflight(parsePreflightArgs(["--data", dataDir]), {
+      ...deps,
+      loadConfig: () => ({
+        ...actualConfig,
+        repos: [{ ...actualConfig.repos[0]!, map: { files: ["AGENTS.md"], modules: ["src/missing.ts"], maxRunsPerNight: 20 } }],
+      }),
+      pathExists: (p) => p === join(baseCheckout, ".git") || p === join(baseCheckout, "AGENTS.md"),
+    });
+    expect(badMapPath.ok).toBe(false);
+    expect(badMapPath.checks.find((c) => c.name === "repo-tests")?.detail).toContain("configured map path does not exist: src/missing.ts");
   });
 });

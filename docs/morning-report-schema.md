@@ -36,7 +36,8 @@ Both files are generated deterministically from the same `NightFacts` parsed out
 | `limits` | `LimitWait[]` | Usage/rate-limit waits per job. |
 | `fallbacks` | `Fallback[]` | Switches to the configured fallback model after exceeding `limits.max_wait_minutes`. |
 | `holds` | `Hold[]` | Non-limit holds (e.g. spend budget exhausted). |
-| `otherJobs` | `OtherJob[]` | Non-fix jobs (`sonar-sweep:*`, `demo-*`, etc.) that reached a `job-outcome`. |
+| `otherJobs` | `OtherJob[]` | Non-fix jobs (`sonar-sweep:*`, `demo-*`, `map:*`, etc.) that reached a `job-outcome`. |
+| `claims` | `ClaimsSummary` | Verified/unverified mapper claims, cross-check contradictions, and earlier claims proved wrong. |
 | `lines` | `number` | Number of valid run-log events read for the night. |
 | `unreadable` | `number` | Number of torn or unparseable lines in `run-log.jsonl`. |
 
@@ -63,6 +64,7 @@ Both files are generated deterministically from the same `NightFacts` parsed out
 - `decision`: `{ reason: string, options: string[] } | null`, what the fixer left for a human when `result` is `"needs human"`
 - `rejection`: `string[] | null`, why the last change was refused before any push (protected path, new suppression, deleted or skipped test) when `result` is `"change rejected"`
 - `gates`: `{ at: number, atIso: string, round: number, status: string, failing: string[], newIssues: number }[]`
+- `gateStory`: `string | null`, narrative of the gate rejection, subsequent repair rounds, and outcome (even when the job later failed)
 - `error`: `string | null`
 - `waiting`: `{ kind: "limited" | "held", until: number | null, untilIso: string | null, reason: string } | null`
 - `notFinished`: `{ reason: string, until: number | null, untilIso: string | null } | null`, set when the night ended with the job still in the queue (not a failure)
@@ -102,3 +104,12 @@ Both files are generated deterministically from the same `NightFacts` parsed out
 - `jobId`: `string`
 - `outcome`: `string`
 - `error`: `string | null`
+
+### `ClaimsSummary`
+
+- `checked`: `number`
+- `verified`: `number`
+- `unverifiedCount`: `number`
+- `unverified`: `Claim[]`
+- `contradictions`: `{ repo: string, subject: string, property: string, a: Claim, b: Claim }[]`
+- `wrong`: `{ repo: string, was: Claim, now: Claim }[]`

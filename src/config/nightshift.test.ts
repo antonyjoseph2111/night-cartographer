@@ -1,4 +1,4 @@
-import { writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -10,6 +10,7 @@ import {
   DEFAULT_GATE_TIMEOUT_MS,
   DEFAULT_INSTALL_TIMEOUT_MS,
   DEFAULT_MAX_IN_FLIGHT_PRS,
+  DEFAULT_MAX_MAP_RUNS,
   DEFAULT_TEST_TIMEOUT_MS,
   describeModel,
   loadNightshiftConfig,
@@ -197,6 +198,23 @@ describe("repos, sonar_fix and budget", () => {
     expect(() => parseNightshiftConfig({ budget: { max_fallback_runs_per_night: -1 } })).toThrow("budget.max_fallback_runs_per_night must be an integer >= 0");
     expect(() => parseNightshiftConfig({ budget: [] })).toThrow("budget must be a mapping");
   });
+
+  it("parses per-repo docs.files, docs.modules and budget.max_map_runs_per_night (default 20)", () => {
+    const cfg = parseNightshiftConfig({
+      repos: [{ ...repo, docs: { files: ["./README.md"], modules: ["src/a.ts/"] } }],
+    });
+    expect(cfg.repos[0]?.map).toEqual({ files: ["README.md"], modules: ["src/a.ts"], maxRunsPerNight: DEFAULT_MAX_MAP_RUNS });
+    expect(DEFAULT_MAX_MAP_RUNS).toBe(20);
+
+    const custom = parseNightshiftConfig({
+      repos: [{ ...repo, docs: { files: ["AGENTS.md"], modules: [] }, budget: { max_map_runs_per_night: 7 } }],
+    });
+    expect(custom.repos[0]?.map).toEqual({ files: ["AGENTS.md"], modules: [], maxRunsPerNight: 7 });
+
+    expect(() => parseNightshiftConfig({ repos: [{ ...repo, docs: { nope: [] } }] })).toThrow("repos[0].docs takes only files, modules");
+    expect(() => parseNightshiftConfig({ repos: [{ ...repo, docs: { files: ["../etc/passwd"] } }] })).toThrow("must be paths inside the repo");
+    expect(() => parseNightshiftConfig({ repos: [{ ...repo, budget: { max_map_runs_per_night: -1 } }] })).toThrow("max_map_runs_per_night must be an integer >= 0");
+  });
 });
 
 describe("parseNightshiftYaml", () => {
@@ -263,6 +281,24 @@ describe("loadNightshiftConfig", () => {
       "packages/desktop-client",
       "packages/sync-server",
     ]);
+    expect(actual.map).toEqual({
+      files: ["AGENTS.md", "packages/docs/docs/contributing/index.md", "packages/cli/README.md"],
+      modules: [
+        "packages/loot-core/src/server/api.ts",
+        "packages/loot-core/src/server/aql/compiler.ts",
+        "packages/loot-core/src/server/budget/actions.ts",
+        "packages/loot-core/src/server/schedules/app.ts",
+        "packages/sync-server/src/load-config.ts",
+        "packages/sync-server/src/app-sync.ts",
+      ],
+      maxRunsPerNight: 20,
+    });
+    const actualCheckout = fileURLToPath(new URL("../../data/repos/actual", import.meta.url));
+    if (existsSync(join(actualCheckout, ".git"))) {
+      for (const path of [...actual.map!.files, ...actual.map!.modules]) {
+        expect([path, existsSync(join(actualCheckout, path))]).toEqual([path, true]);
+      }
+    }
   });
 
   it("the actual repo only takes script files of its three packages, never a migration", () => {

@@ -2,9 +2,10 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { FileOmegaDurableTaskJournalStore } from "@future-agi/omega-core";
 import { loadNightshiftConfig, repoNamed, type NightshiftConfig } from "../config/nightshift.js";
-import { openFallbackBudget, openTirionBudget, type TirionBudget } from "../gatekeeper/budget.js";
+import { openFallbackBudget, openMapBudget, openTirionBudget, type TirionBudget } from "../gatekeeper/budget.js";
 import { openInFlightTracker } from "../gatekeeper/in-flight.js";
-import { appendRunLog, type RunLogLine } from "../gatekeeper/run-log.js";
+import { appendRunLog, readRunLog, type RunLogLine } from "../gatekeeper/run-log.js";
+import { MAP_JOB_TYPE, fixJobsRun, mapJobSteps, nextMapJob, type MapDeps } from "../map/job.js";
 import {
   NIGHT_OVER_REASON,
   SONAR_FIX_TYPE,
@@ -202,7 +203,35 @@ export async function runWorker(
       ...(args.tirionBin === undefined ? {} : { tirionBin: args.tirionBin }),
       ...(boundaries.tirionRunner === undefined ? {} : { tirionRunner: boundaries.tirionRunner }),
     };
+    const mapDeps: MapDeps = {
+      config,
+      dataDir: resolve(args.dataDir),
+      budget: (repo) =>
+        openMapBudget({ repo: repo.name, maxRuns: repo.map?.maxRunsPerNight ?? 0, dir: join(args.dataDir, "budget"), now: now(), night: budget.night }),
+      githubToken: gatekeeper.githubToken,
+      log,
+      now,
+      ...(args.tirionBin === undefined ? {} : { tirionBin: args.tirionBin }),
+      ...(boundaries.tirionRunner === undefined ? {} : { tirionRunner: boundaries.tirionRunner }),
+    };
+    /** Queues a map job when the fix jobs have earned one. Never lets a failure reach the fixes. */
+    const scheduleMap = () => {
+      try {
+        if (!config.repos.some((repo) => repo.map !== undefined)) return;
+        const job = nextMapJob({
+          config,
+          night: budget.night,
+          items: queue.list(),
+          fixJobs: fixJobsRun(readRunLog(runLog).lines, budget.night),
+          hasRoom: (name) => mapDeps.budget(repoNamed(config, name)).hasRoom(),
+        });
+        if (job !== undefined) submit(job, `map job ${job.step_id}`);
+      } catch (error) {
+        log(`map scheduling failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    };
     const handlers: Record<string, JobHandler> = {
+      [MAP_JOB_TYPE]: (job) => mapJobSteps(job, mapDeps),
       [ECHO_STEPS_TYPE]: (job) => echoSteps(job, { logPath: args.logPath, stepMs: args.stepMs, log }),
       [TIRION_JOB_TYPE]: (job, context) =>
         tirionJob(job, context, {
@@ -239,8 +268,10 @@ export async function runWorker(
             }
             const event = outcomeEvent(outcome, at());
             if (event !== undefined) appendRunLog(runLog, event);
+            scheduleMap();
           },
         };
+        scheduleMap();
         const drained =
           window === undefined
             ? await drainQueue(deps, { exitWhenIdle: args.exitWhenIdle, pollMs: args.pollMs, sleep: idleSleep })

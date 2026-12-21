@@ -107,6 +107,11 @@ export function openTirionBudget(options: TirionBudgetOptions): TirionBudget {
   return openRunLedger({ ...options, kind: "tirion-runs" });
 }
 
+/** A per-repo, per-night cap on map and verify runs, counted apart from fixes. */
+export function openMapBudget(options: TirionBudgetOptions & { readonly repo: string }): TirionBudget {
+  return openRunLedger({ ...options, kind: `map-runs-${options.repo.replace(/[^A-Za-z0-9._-]/g, "_")}` });
+}
+
 /** A per-night cap on Tirion runs executed on the fallback model, persisted alongside `openTirionBudget`. */
 export function openFallbackBudget(options: TirionBudgetOptions): TirionBudget {
   return openRunLedger({ ...options, kind: "fallback-runs" });

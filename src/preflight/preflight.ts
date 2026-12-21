@@ -430,6 +430,13 @@ async function checkRepoTests(
         if (!testRun.passed) {
           problems.push(`${repo.name}: ${cmd} exited ${testRun.exitCode}`);
         }
+        if (repo.map !== undefined) {
+          for (const mapPath of [...repo.map.files, ...repo.map.modules]) {
+            if (!pathExists(join(baseCheckout, mapPath))) {
+              problems.push(`${repo.name}: configured map path does not exist: ${mapPath}`);
+            }
+          }
+        }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         problems.push(`${repo.name}: ${redactToken(message, token)}`);

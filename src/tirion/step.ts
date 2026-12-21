@@ -25,6 +25,8 @@ export interface TirionStepOptions {
   /** Repair round: resume this session id. */
   readonly resumeSessionId?: string;
   readonly bin?: string;
+  /** `ask` runs Tirion read-only. */
+  readonly mode?: "ask";
   readonly timeoutSec?: number;
   readonly providerProfile?: string;
   readonly baseModel?: string;
@@ -90,6 +92,7 @@ export function tirionStep(options: TirionStepOptions): SagaStep {
         providerProfile: options.providerProfile ?? TIRION_DEFAULTS.providerProfile,
         baseModel: options.baseModel ?? TIRION_DEFAULTS.baseModel,
         ...(resumeSessionId === undefined ? {} : { resumeSessionId }),
+        ...(options.mode === undefined ? {} : { mode: options.mode }),
       });
       const runner = options.runner ?? defaultTirionRunner();
       const timeoutSec = options.timeoutSec ?? TIRION_DEFAULTS.timeoutSec;

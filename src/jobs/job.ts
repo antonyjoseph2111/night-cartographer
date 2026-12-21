@@ -6,6 +6,8 @@ export interface Job {
   readonly repo: string;
   readonly payload: JsonObject;
   readonly step_id: string;
+  /** Queue priority; default `normal`. */
+  readonly priority?: EnqueueWorkInput["priority"];
 }
 
 function isNonBlank(value: unknown): value is string {
@@ -30,6 +32,7 @@ export function toEnqueueInput(job: Job): EnqueueWorkInput {
   return {
     idempotencyKey: job.step_id,
     kind: job.type,
+    ...(job.priority === undefined ? {} : { priority: job.priority }),
     payload: { repo: job.repo, payload: job.payload, step_id: job.step_id },
   };
 }

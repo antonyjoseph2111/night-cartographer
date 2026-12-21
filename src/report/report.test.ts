@@ -8,7 +8,7 @@ import { tempDir } from "../test-helpers.js";
 import type { TirionRunner } from "../tirion/runner.js";
 import { parseReportArgs, runReport } from "./cli.js";
 import { nightFacts, parseFixJobId, selectNight } from "./facts.js";
-import { DISCORD_LIMIT, aiOpener, cleanOpener, discordMessage, generateReport, openerFacts, postToDiscord, reportJsonPath, reportPath, type PostFetch } from "./generate.js";
+import { DISCORD_LIMIT, aiOpener, cleanOpener, discordMessage, generateReport, onboardingPath, openerFacts, postToDiscord, reportJsonPath, reportPath, type PostFetch } from "./generate.js";
 import { MORNING_REPORT_SCHEMA } from "./json.js";
 import { MAX_BULLETS, checkTimeZone, formatDuration, renderReport } from "./render.js";
 
@@ -523,5 +523,112 @@ describe("worker run log", () => {
     });
     expect(outcomeEvent({ kind: "held", jobId: "j", reason: "r", until: 0 }, at)).toMatchObject({ outcome: "held", until: "1970-01-01T00:00:00.000Z" });
     expect(outcomeEvent({ kind: "failed", jobId: "j", error: "e" }, at)).toEqual({ kind: "job-outcome", at, jobId: "j", outcome: "failed", reason: "e" });
+  });
+});
+
+describe("gate rejection story on failed jobs and real Rounds column", () => {
+  it("tells the gate rejection condition, repair action and ending even when the job later failed, and counts real rounds", async () => {
+    const dataDir = tempDir();
+    const lines: RunLogLine[] = [
+      { kind: "worker-start", at: "2026-12-20T01:00:00Z", workerId: "w", night: "2026-12-19", recoveredJobs: [], budgetUsed: 0, budgetMax: 20 },
+      { kind: "step", at: "2026-12-20T01:01:00Z", jobId: "sonar-fix:shop:K1", step: "worktree", outcome: "ok", durationMs: 10, model: null, sessionId: null, prNumber: null, gateStatus: null, data: { repo: "shop", issue: "K1", rule: "ts:S1", message: "msg", file: "src/a.ts:10" } },
+      { kind: "step", at: "2026-12-20T01:05:00Z", jobId: "sonar-fix:shop:K1", step: "fix-0", outcome: "ok", durationMs: 10, model: "claude-plan/claude-sonnet-5-5", sessionId: "s1", prNumber: null, gateStatus: null, data: { round: 0 } },
+      { kind: "step", at: "2026-12-20T01:06:00Z", jobId: "sonar-fix:shop:K1", step: "test-0", outcome: "ok", durationMs: 10, model: null, sessionId: "s1", prNumber: null, gateStatus: null, data: { round: 0, passed: true, exit_code: 0 } },
+      { kind: "step", at: "2026-12-20T01:07:00Z", jobId: "sonar-fix:shop:K1", step: "pr-0", outcome: "ok", durationMs: 10, model: null, sessionId: "s1", prNumber: 12, gateStatus: null, data: { round: 0, pr_url: "https://github.com/acme/shop/pull/12", reused: false } },
+      { kind: "step", at: "2026-12-20T01:12:00Z", jobId: "sonar-fix:shop:K1", step: "gate-0", outcome: "ok", durationMs: 10, model: null, sessionId: "s1", prNumber: 12, gateStatus: "ERROR", data: { round: 0, failing: ["new_coverage 53.3 (LT 80)"], new_issues: 0 } },
+      { kind: "step", at: "2026-12-20T01:15:00Z", jobId: "sonar-fix:shop:K1", step: "fix-1", outcome: "ok", durationMs: 10, model: "claude-plan/claude-sonnet-5-5", sessionId: "s1", prNumber: 12, gateStatus: null, data: { round: 1 } },
+      { kind: "step", at: "2026-12-20T01:16:00Z", jobId: "sonar-fix:shop:K1", step: "test-1", outcome: "ok", durationMs: 10, model: null, sessionId: "s1", prNumber: 12, gateStatus: null, data: { round: 1, passed: true, exit_code: 0 } },
+      { kind: "step", at: "2026-12-20T01:17:00Z", jobId: "sonar-fix:shop:K1", step: "pr-1", outcome: "failed", durationMs: 10, model: null, sessionId: "s1", prNumber: 12, gateStatus: null, error: "git push rejected" },
+      { kind: "job-outcome", at: "2026-12-20T01:17:01Z", jobId: "sonar-fix:shop:K1", outcome: "failed", reason: "git push rejected" },
+      { kind: "worker-end", at: "2026-12-20T01:17:05Z", workerId: "w", ok: true, budgetUsed: 2, budgetMax: 20 },
+    ];
+    writeFileSync(runLogPath(dataDir), lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+    const r = await generateReport({ dataDir, timeZone: "UTC", now: NOW });
+    expect(r.facts.fixJobs[0]?.rounds).toBe(2);
+    expect(r.facts.fixJobs[0]?.gateStory).toBe(
+      "SonarQube rejected round 1: coverage on new code 53.3%, needs 80%; round 2 patched and passed tests, push/PR failed (git push rejected); ended failed",
+    );
+    expect(r.details).toContain("| shop | ts:S1: msg | 2 | ERROR | failed | [PR #12](https://github.com/acme/shop/pull/12) |");
+    expect(r.details).toContain("SonarQube rejected round 1: coverage on new code 53.3%, needs 80%; round 2 patched and passed tests, push/PR failed (git push rejected); ended failed.");
+    expect(r.main).toContain("SonarQube rejected round 1: coverage on new code 53.3%, needs 80%");
+    expect(r.json.facts.fixJobs[0]?.rounds).toBe(2);
+    expect(r.json.facts.fixJobs[0]?.gateStory).toContain("coverage on new code 53.3%, needs 80%");
+    expect(existsSync(onboardingPath(dataDir))).toBe(true);
+  });
+});
+
+describe("claims, contradictions and onboarding in morning report", () => {
+  it("reports checked/verified/unverified claims, contradictions under For you to decide, wrong claims, and onboarding.md", async () => {
+    const dataDir = tempDir();
+    const earlier = {
+      source: "module",
+      target: "src/a.ts",
+      subject: "a.unit",
+      property: "unit",
+      value: "cents",
+      file: "src/a.ts",
+      line: 1,
+      quote: "const u = 'cents'",
+      status: "verified",
+      cited: true,
+      refuted: false,
+      reason: "confirmed",
+    };
+    const nowWrong = { ...earlier, status: "unverified", refuted: true, reason: "disproved at src/a.ts:1" };
+    const docSide = {
+      source: "doc",
+      target: "README.md",
+      subject: "cart.total",
+      property: "unit",
+      value: "dollars",
+      file: "README.md",
+      line: 2,
+      quote: "amounts are dollars",
+      status: "unverified",
+      cited: true,
+      refuted: true,
+      reason: "disproved at src/cart.ts:5",
+    };
+    const codeSide = {
+      source: "module",
+      target: "src/cart.ts",
+      subject: "cart.total",
+      property: "unit",
+      value: "cents",
+      file: "src/cart.ts",
+      line: 5,
+      quote: "return cents;",
+      status: "verified",
+      cited: true,
+      refuted: false,
+      reason: "confirmed",
+    };
+    const lines: RunLogLine[] = [
+      { kind: "worker-start", at: "2026-12-19T01:00:00Z", workerId: "w", night: "2026-12-18", recoveredJobs: [], budgetUsed: 0, budgetMax: 10 },
+      { kind: "step", at: "2026-12-19T01:05:00Z", jobId: "map:shop:2026-12-18:module:src/a.ts", step: "verify", outcome: "ok", durationMs: 10, model: null, sessionId: null, prNumber: null, gateStatus: null, data: { repo: "shop", target: "src/a.ts", claims: [earlier] } },
+      { kind: "worker-start", at: "2026-12-20T01:00:00Z", workerId: "w", night: "2026-12-19", recoveredJobs: [], budgetUsed: 0, budgetMax: 10 },
+      { kind: "step", at: "2026-12-20T01:05:00Z", jobId: "map:shop:2026-12-19:module:src/a.ts", step: "verify", outcome: "ok", durationMs: 10, model: null, sessionId: null, prNumber: null, gateStatus: null, data: { repo: "shop", target: "src/a.ts", claims: [nowWrong] } },
+      { kind: "step", at: "2026-12-20T01:10:00Z", jobId: "map:shop:2026-12-19:doc:README.md", step: "verify", outcome: "ok", durationMs: 10, model: null, sessionId: null, prNumber: null, gateStatus: null, data: { repo: "shop", target: "README.md", claims: [docSide] } },
+      { kind: "step", at: "2026-12-20T01:15:00Z", jobId: "map:shop:2026-12-19:module:src/cart.ts", step: "verify", outcome: "ok", durationMs: 10, model: null, sessionId: null, prNumber: null, gateStatus: null, data: { repo: "shop", target: "src/cart.ts", claims: [codeSide] } },
+      { kind: "worker-end", at: "2026-12-20T01:20:00Z", workerId: "w", ok: true, budgetUsed: 0, budgetMax: 10 },
+    ];
+    writeFileSync(runLogPath(dataDir), lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+    const r = await generateReport({ dataDir, timeZone: "UTC", now: NOW });
+    expect(r.main).toContain("Checked 3 claims (1 verified, 2 unverified).");
+    expect(section(r.main, "## For you to decide")).toEqual([
+      '- **cart.total · unit**: `README.md:2` says dollars ("amounts are dollars"), but `src/cart.ts:5` says cents ("return cents;"). I open no PR for this.',
+    ]);
+    expect(section(r.main, "## What I got wrong")).toEqual([
+      "- I had verified a.unit · unit = cents (`src/a.ts:1`); disproved at src/a.ts:1.",
+    ]);
+    expect(r.json.facts.claims.checked).toBe(3);
+    expect(r.json.facts.claims.verified).toBe(1);
+    expect(r.json.facts.claims.unverifiedCount).toBe(2);
+    expect(r.json.facts.claims.contradictions).toHaveLength(1);
+    expect(r.json.facts.claims.wrong).toHaveLength(1);
+    const onboard = readFileSync(r.onboardingPath, "utf8");
+    expect(onboard).toContain("cart.total · unit: cents (`src/cart.ts:5`)");
+    expect(onboard).not.toContain("amounts are dollars");
+    expect(onboard).not.toContain("a.unit");
   });
 });

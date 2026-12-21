@@ -1,5 +1,6 @@
 import type { JsonObject, JsonValue } from "@future-agi/omega-core";
 import type { RunLogEvent, RunLogLine, WorkerLogEvent } from "../gatekeeper/run-log.js";
+import { claimFacts, type ClaimFacts } from "../map/facts.js";
 
 /** Everything the morning report says, taken from run-log lines by plain code. No clock, no guessing. */
 
@@ -31,6 +32,8 @@ export interface FixJob {
   /** What the fixer left for a human, when the result is `needs human`. */
   readonly decision?: { readonly reason: string; readonly options: readonly string[] };
   readonly gates: readonly GateRound[];
+  /** Story of gate rejections and repair rounds, even when the job later failed. */
+  readonly gateStory?: string;
   /** The worker's error when the job failed outright. */
   readonly error: string | undefined;
   /** Set when the job's last word in the log is a wait (usage limit or hold). */
@@ -112,6 +115,7 @@ export interface NightFacts {
   readonly models: readonly string[];
   readonly durableRuns: readonly { readonly runId: string; readonly status: string }[];
   readonly otherJobs: readonly OtherJob[];
+  readonly claims: ClaimFacts;
   readonly lines: number;
   readonly unreadable: number;
 }
@@ -127,6 +131,7 @@ const startedAt = (event: RunLogEvent): number => time(event.at) - event.duratio
 
 export const isFixJob = (jobId: string): boolean => jobId.startsWith("sonar-fix:");
 export const isSweepJob = (jobId: string): boolean => jobId.startsWith("sonar-sweep:");
+export const isMapJob = (jobId: string): boolean => jobId.startsWith("map:");
 
 /** `sonar-fix:<repo>:<issue key>`; the key may itself hold `:`. */
 export function parseFixJobId(jobId: string): { repo: string; issueKey: string } {
@@ -160,6 +165,106 @@ function notFinishedFacts(lines: readonly RunLogLine[]): Map<string, NonNullable
   return found;
 }
 
+const METRIC_LABELS: Readonly<Record<string, { readonly label: string; readonly unit: string }>> = {
+  new_coverage: { label: "coverage on new code", unit: "%" },
+  coverage: { label: "coverage", unit: "%" },
+  new_duplicated_lines_density: { label: "duplicated lines on new code", unit: "%" },
+  duplicated_lines_density: { label: "duplicated lines", unit: "%" },
+  new_security_hotspots_reviewed: { label: "security hotspots reviewed on new code", unit: "%" },
+  new_violations: { label: "new issues", unit: "" },
+  new_bugs: { label: "new bugs", unit: "" },
+  new_vulnerabilities: { label: "new vulnerabilities", unit: "" },
+  new_code_smells: { label: "new code smells", unit: "" },
+};
+
+/** Turns a logged gate condition like `"new_coverage 53.3 (LT 80)"` into prose with actual and required values. */
+export function formatGateCondition(raw: string): string {
+  const match = /^(\S+)\s+(\S+)\s+\((LT|GT|EQ|NE)\s+(\S+)\)$/.exec(raw.trim());
+  if (match === null) return raw;
+  const [, metricKey = "", actual = "", comparator = "", threshold = ""] = match;
+  const info = METRIC_LABELS[metricKey] ?? { label: metricKey.replaceAll("_", " "), unit: "" };
+  const requirement =
+    comparator === "LT"
+      ? `needs ${threshold}${info.unit}`
+      : comparator === "GT"
+        ? `max ${threshold}${info.unit}`
+        : comparator === "EQ"
+          ? `cannot be ${threshold}${info.unit}`
+          : `must be ${threshold}${info.unit}`;
+  return `${info.label} ${actual}${info.unit}, ${requirement}`;
+}
+
+function gateFailureSummary(gate: GateRound): string {
+  const parts = gate.failing.map(formatGateCondition);
+  if (gate.newIssues > 0 && !parts.some((p) => p.includes("new issue"))) {
+    parts.push(`${gate.newIssues} new ${gate.newIssues === 1 ? "issue" : "issues"}`);
+  }
+  return parts.length > 0 ? parts.join(", ") : "quality gate failed";
+}
+
+function repairRoundSummary(steps: readonly RunLogEvent[], roundIndex: number, gates: readonly GateRound[]): string | undefined {
+  const round = roundIndex + 1;
+  const findStep = (prefix: string) => steps.filter((s) => s.step === `${prefix}-${roundIndex}` && s.outcome !== "skipped").at(-1);
+  const fix = findStep("fix");
+  const test = findStep("test");
+  const pr = findStep("pr");
+  const gateStep = findStep("gate");
+  const gate = gates.filter((g) => g.round === round).at(-1);
+  if (fix === undefined && test === undefined && pr === undefined && gateStep === undefined) return undefined;
+  if (fix?.outcome === "failed") return `round ${round} repair failed (${fix.error ?? "error"})`;
+  if (fix?.outcome === "parked") return `round ${round} waited on limit/hold`;
+  if (fix !== undefined && text(obj(obj(fix.data)["needs_human"])["reason"]) !== undefined) {
+    return `round ${round} asked for a human decision`;
+  }
+  if (test?.outcome === "failed") return `round ${round} patched, test run failed (${test.error ?? "error"})`;
+  const rejected = Array.isArray(obj(test?.data)["rejected"])
+    ? (obj(test?.data)["rejected"] as JsonValue[]).filter((r): r is string => typeof r === "string")
+    : [];
+  if (rejected.length > 0) return `round ${round} patched, rejected before push (${rejected.join("; ")})`;
+  if (obj(test?.data)["no_change"] === true) return `round ${round} made no changes`;
+  if (obj(test?.data)["passed"] === false) {
+    const code = count(obj(test?.data)["exit_code"]);
+    return `round ${round} patched, tests failed${code === undefined ? "" : ` (exit ${code})`}`;
+  }
+  if (pr?.outcome === "failed") return `round ${round} patched and passed tests, push/PR failed (${pr.error ?? "error"})`;
+  if (gate?.status === "OK") return `round ${round} repaired and passed the gate`;
+  if (gate?.status === "ERROR") return `round ${round} pushed a repair, gate rejected (${gateFailureSummary(gate)})`;
+  if (gate?.status === "TIMEOUT") return `round ${round} pushed a repair, gate timed out`;
+  if (gateStep?.outcome === "failed") return `round ${round} pushed a repair, gate check failed (${gateStep.error ?? "error"})`;
+  if (pr?.outcome === "ok") return `round ${round} patched, passed tests and pushed`;
+  if (obj(test?.data)["passed"] === true) return `round ${round} patched and passed tests`;
+  return `round ${round} ran repair`;
+}
+
+function buildGateStory(
+  steps: readonly RunLogEvent[],
+  gates: readonly GateRound[],
+  result: string | undefined,
+  error: string | undefined,
+  waiting: FixJob["waiting"],
+  notFinished: FixJob["notFinished"],
+): string | undefined {
+  const firstRejected = gates.find((g) => g.status === "ERROR");
+  if (firstRejected === undefined) return undefined;
+  const parts = [`SonarQube rejected round ${firstRejected.round}: ${gateFailureSummary(firstRejected)}`];
+  const stepRoundIndices = steps
+    .filter((s) => s.outcome !== "skipped")
+    .map((s) => /^(?:fix|test|pr|gate)-(\d+)$/.exec(s.step)?.[1])
+    .filter((n): n is string => n !== undefined)
+    .map(Number);
+  const maxRound = Math.max(firstRejected.round - 1, ...stepRoundIndices);
+  for (let r = firstRejected.round; r <= maxRound; r++) {
+    const summary = repairRoundSummary(steps, r, gates);
+    if (summary !== undefined) parts.push(summary);
+  }
+  if (result !== undefined) parts.push(`ended ${result}`);
+  else if (error !== undefined) parts.push(parts.at(-1)?.includes(error) ? "ended failed" : `failed: ${error}`);
+  else if (notFinished !== undefined) parts.push(`not finished (${notFinished.reason})`);
+  else if (waiting !== undefined) parts.push(`waiting (${waiting.kind})`);
+  else parts.push("unfinished");
+  return parts.join("; ");
+}
+
 function fixJobFacts(jobId: string, lines: readonly RunLogLine[], notFinished: FixJob["notFinished"]): FixJob {
   const steps = lines.filter((l): l is RunLogEvent => isStep(l) && l.jobId === jobId);
   const outcomes = lines.filter((l): l is Extract<WorkerLogEvent, { kind: "job-outcome" }> => l.kind === "job-outcome" && l.jobId === jobId);
@@ -191,6 +296,16 @@ function fixJobFacts(jobId: string, lines: readonly RunLogLine[], notFinished: F
   const reason = text(asked["reason"]);
   const options = Array.isArray(asked["options"]) ? asked["options"].filter((o): o is string => typeof o === "string") : [];
   const prNumber = steps.map((s) => s.prNumber).filter((n): n is number => n !== null).at(-1);
+  const stepRounds = steps
+    .filter((s) => s.outcome !== "skipped" && s.outcome !== "parked")
+    .map((s) => /^(?:fix|test|pr|gate)-(\d+)$/.exec(s.step)?.[1])
+    .filter((n): n is string => n !== undefined)
+    .map(Number);
+  const derivedRounds = stepRounds.length === 0 ? undefined : Math.max(...stepRounds) + 1;
+  const rounds = count(obj(done?.data)["rounds"]) ?? derivedRounds;
+  const result = done?.outcome;
+  const error = lastOutcome?.outcome === "failed" ? lastOutcome.reason : undefined;
+  const gateStory = buildGateStory(steps, gates, result, error, waiting, notFinished);
   return {
     jobId,
     repo: text(data("repo")) ?? repo,
@@ -201,12 +316,13 @@ function fixJobFacts(jobId: string, lines: readonly RunLogLine[], notFinished: F
     tried: steps.length > 0,
     prNumber,
     prUrl: text(data("pr_url")),
-    rounds: count(obj(done?.data)["rounds"]),
-    result: done?.outcome,
+    rounds,
+    result,
     ...(rejection.length === 0 ? {} : { rejection }),
     ...(reason === undefined ? {} : { decision: { reason, options } }),
     gates,
-    error: lastOutcome?.outcome === "failed" ? lastOutcome.reason : undefined,
+    ...(gateStory === undefined ? {} : { gateStory }),
+    error,
     waiting,
     ...(notFinished === undefined ? {} : { notFinished }),
   };
@@ -356,6 +472,7 @@ export function nightFacts(all: readonly RunLogLine[], options: { night?: string
         const last = outcomes.filter((o) => o.jobId === jobId).at(-1);
         return last === undefined ? [] : [{ jobId, outcome: last.outcome, error: last.outcome === "failed" ? last.reason : undefined }];
       }),
+    claims: claimFacts(all, options.night),
     lines: lines.length,
     unreadable: options.unreadable ?? 0,
   };

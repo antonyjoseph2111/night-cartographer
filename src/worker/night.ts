@@ -5,6 +5,7 @@ import { nightKey, type TirionBudget } from "../gatekeeper/budget.js";
 import type { InFlightPrTracker } from "../gatekeeper/in-flight.js";
 import type { NotFinishedJob, WorkerLogEvent } from "../gatekeeper/run-log.js";
 import { NIGHT_OVER_REASON, SONAR_FIX_TYPE } from "../gatekeeper/sonar-fix.js";
+import { MAP_JOB_TYPE } from "../map/job.js";
 import {
   GATE_WAIT_REASON_PREFIX,
   HELD_REASON_PREFIX,
@@ -223,12 +224,15 @@ export async function drainNight(processDeps: ProcessDeps, options: NightOptions
   const planIdle = (at: number): Wait | undefined => {
     const queued = queue.list().filter(isQueued);
     // A job held past the deadline (a spent budget) will not run tonight, so it does not count as work left.
-    const workLeft = queued.filter((item) => !(waitsOn(item, HELD_REASON_PREFIX) && (item.notBefore ?? 0) >= window.deadline));
+    // A waiting map job is not work that may put off the next sweep for fixes.
+    const workLeft = queued.filter((item) => item.kind !== MAP_JOB_TYPE && !(waitsOn(item, HELD_REASON_PREFIX) && (item.notBefore ?? 0) >= window.deadline));
     const spent = budget.hasRoom() ? undefined : `tirion budget used up (${budget.used()}/${budget.max})`;
     if (spent !== undefined) noteOnce(`${spent}; staying up until ${iso(window.deadline)} without starting new fixes`);
     if (workLeft.length > 0) return { waitingFor: describeWaiting(workLeft, at), until: Math.min(earliest(workLeft, at), window.deadline) };
-    if (spent !== undefined) return { waitingFor: `the end of the night: ${spent}`, until: window.deadline };
-    return sweepOrWait(at);
+    const idle = spent === undefined ? sweepOrWait(at) : { waitingFor: `the end of the night: ${spent}`, until: window.deadline };
+    const maps = queued.filter((item) => item.kind === MAP_JOB_TYPE);
+    if (idle === undefined || maps.length === 0 || earliest(maps, at) >= idle.until) return idle;
+    return { waitingFor: describeWaiting(maps, at), until: earliest(maps, at) };
   };
 
   for (;;) {

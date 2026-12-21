@@ -65,6 +65,17 @@ export interface RepoConfig {
   readonly maxInFlightPrs: number;
   /** Path globs deciding which SonarQube issues may get a fix job; absent means all. No fix may touch an excluded path. */
   readonly issues?: IssuePathFilter;
+  /** Docs and modules to map and verify; absent means none. */
+  readonly map?: MapConfig;
+}
+
+export interface MapConfig {
+  /** `docs.files` */
+  readonly files: readonly string[];
+  /** `docs.modules`: files or directories. */
+  readonly modules: readonly string[];
+  /** `budget.max_map_runs_per_night`: Mapper and Verifier runs, counted apart from fixes. */
+  readonly maxRunsPerNight: number;
 }
 
 export interface SonarFixConfig {
@@ -96,6 +107,7 @@ export const DEFAULT_CLONE_TIMEOUT_MS = 20 * MINUTE_MS;
 export const DEFAULT_TEST_TIMEOUT_MS = 30 * MINUTE_MS;
 export const DEFAULT_GATE_TIMEOUT_MS = 30 * MINUTE_MS;
 export const DEFAULT_MAX_IN_FLIGHT_PRS = 4;
+export const DEFAULT_MAX_MAP_RUNS = 20;
 
 export const DEFAULT_CONFIG: NightshiftConfig = {
   models: {
@@ -243,6 +255,31 @@ function parseIssueFilter(value: unknown, where: string): IssuePathFilter | unde
   };
 }
 
+/** Repo-relative paths that cannot leave the checkout. */
+function parsePaths(value: unknown, where: string): string[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) throw new Error(`${where} must be a list of paths`);
+  return value.map((entry: unknown) => {
+    const path = nonBlank(entry) ? normalizePathPrefix(entry) : "";
+    if (path === "" || path.startsWith("/") || path.split("/").includes("..")) throw new Error(`${where} entries must be paths inside the repo`);
+    return path;
+  });
+}
+
+function parseMap(docs: unknown, budget: unknown, where: string): MapConfig | undefined {
+  const mapping = (value: unknown, key: string, allowed: readonly string[]): Record<string, unknown> => {
+    if (value === undefined || value === null) return {};
+    if (!isRecord(value) || Object.keys(value).some((k) => !allowed.includes(k))) throw new Error(`${where}.${key} takes only ${allowed.join(", ")}`);
+    return value;
+  };
+  const listed = mapping(docs, "docs", ["files", "modules"]);
+  const caps = mapping(budget, "budget", ["max_map_runs_per_night"]);
+  const maxRunsPerNight = count(caps["max_map_runs_per_night"], `${where}.budget.max_map_runs_per_night`, DEFAULT_MAX_MAP_RUNS, 0);
+  const files = parsePaths(listed["files"], `${where}.docs.files`);
+  const modules = parsePaths(listed["modules"], `${where}.docs.modules`);
+  return files.length + modules.length === 0 ? undefined : { files, modules, maxRunsPerNight };
+}
+
 function parseRepo(value: unknown, index: number): RepoConfig {
   const where = `repos[${index}]`;
   if (!isRecord(value)) throw new Error(`${where} must be a mapping`);
@@ -302,6 +339,7 @@ function parseRepo(value: unknown, index: number): RepoConfig {
   const preflightTestCommand = optionalString("preflightTestCommand", "preflight_test_command");
   const packages = parsePackages(value["packages"], `${where}.packages`);
   const issues = parseIssueFilter(value["issues"], `${where}.issues`);
+  const map = parseMap(value["docs"], value["budget"], where);
 
   return {
     name: field("name"),
@@ -322,6 +360,7 @@ function parseRepo(value: unknown, index: number): RepoConfig {
     gateTimeoutMs: minutes(pickValue(value, "gateTimeoutMinutes", "gate_timeout_minutes"), `${where}.gateTimeoutMinutes`, DEFAULT_GATE_TIMEOUT_MS),
     maxInFlightPrs: count(pickValue(value, "maxInFlightPrs", "max_in_flight_prs"), `${where}.maxInFlightPrs`, DEFAULT_MAX_IN_FLIGHT_PRS, 1),
     ...(issues === undefined ? {} : { issues }),
+    ...(map === undefined ? {} : { map }),
   };
 }
 

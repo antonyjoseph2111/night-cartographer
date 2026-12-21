@@ -1,4 +1,5 @@
-import { isSweepJob, parseFixJobId, type FixJob, type NightFacts } from "./facts.js";
+import { contradictionText, wrongClaimText } from "../map/facts.js";
+import { isMapJob, isSweepJob, parseFixJobId, type FixJob, type NightFacts } from "./facts.js";
 
 /**
  * The morning report, written from `NightFacts` by plain templates: a night-shift handover that fits on
@@ -99,12 +100,15 @@ function summaryBullet(facts: NightFacts): string {
   const untried = facts.fixJobs.length - tried.length;
   const fixed = tried.filter((j) => j.result === "passed").length;
   const repos = new Set(tried.map((j) => j.repo)).size;
-  const others = facts.otherJobs.filter((j) => !isSweepJob(j.jobId)).length;
+  const others = facts.otherJobs.filter((j) => !isSweepJob(j.jobId) && !isMapJob(j.jobId)).length;
   const parts =
     tried.length === 0
       ? ["Didn't try any SonarQube issues."]
       : [`Tried ${plural(tried.length, "SonarQube issue")} across ${plural(repos, "repo")}. ${fixed} fixed with a green gate.`];
   if (untried > 0) parts.push(`${plural(untried, "more fix job")} never got started.`);
+  if (facts.claims.checked > 0) {
+    parts.push(`Checked ${plural(facts.claims.checked, "claim")} (${facts.claims.verified} verified, ${facts.claims.unverified.length} unverified).`);
+  }
   if (others > 0) parts.push(`Also ran ${plural(others, "other job")}.`);
   return parts.join(" ");
 }
@@ -136,6 +140,8 @@ function timeline(facts: NightFacts, tz: string): Timed[] {
     const passed = job.gates.filter((g) => g.status === "OK").at(-1);
     if (rejected !== undefined && passed !== undefined && job.result === "passed") {
       items.push({ at: rejected.at, text: `${t(rejected.at)}: SonarQube rejected my fix for ${issueName(job)}. I repaired it on round ${passed.round}.` });
+    } else if (rejected !== undefined && job.gateStory !== undefined) {
+      items.push({ at: rejected.at, text: `${t(rejected.at)}: ${issueName(job)}: ${job.gateStory}.` });
     }
   }
   for (const restart of facts.restarts) {
@@ -205,12 +211,13 @@ function wrongItems(facts: NightFacts, tz: string): string[] {
     } else if (job.result === "gate timeout" || job.result === "gate never answered") {
       items.push(`${name}: SonarQube never gave a verdict on ${prRef(job)} in time. It's open, but unchecked.`);
     } else if (job.error !== undefined) {
-      items.push(`${name}: failed outright: ${job.error}`);
+      items.push(job.gateStory === undefined ? `${name}: failed outright: ${job.error}` : `${name}: ${job.gateStory}.`);
     } else if (job.tried && job.result === undefined && job.waiting === undefined && job.notFinished === undefined) {
       items.push(`${name}: started but never finished, and the log doesn't say why.`);
     }
   }
   for (const job of facts.otherJobs.filter((j) => j.outcome === "failed")) items.push(`**${job.jobId}** failed: ${job.error ?? "no reason recorded"}`);
+  for (const wrong of facts.claims.wrong) items.push(wrongClaimText(wrong));
   for (const restart of facts.restarts) {
     for (const job of restart.jobs.filter((j) => j.repeated.length > 0)) {
       items.push(`After the restart at ${t(restart.upAt)}, ${job.repeated.join(", ")} of ${jobName(facts, job.jobId)} ran twice.`);
@@ -246,15 +253,16 @@ function needsYou(facts: NightFacts): string[] {
   return items;
 }
 
-/** One line per fix the fixer left for a human: why, what could be done, and the PR closed for it. */
+/** One line per fix or contradiction left for a human: why, what could be done, and any closed PR. */
 function decisionItems(facts: NightFacts): string[] {
-  return facts.fixJobs.flatMap((job) => {
+  const fixDecisions = facts.fixJobs.flatMap((job) => {
     if (job.decision === undefined) return [];
     const where = job.file === undefined ? "" : ` (${job.file})`;
     const options = job.decision.options.map((option, i) => `(${i + 1}) ${option}`).join(" ");
     const pr = job.prNumber === undefined ? "No PR." : `I closed ${prRef(job)}.`;
     return [`**${issueName(job)}**${where}: ${job.decision.reason} Options: ${options} ${pr}`];
   });
+  return [...fixDecisions, ...facts.claims.contradictions.map(contradictionText)];
 }
 
 const cell = (value: string | number | undefined): string => {
@@ -277,6 +285,22 @@ function details(facts: NightFacts, events: readonly Timed[], wrong: readonly st
       const result = displayResult ?? (job.notFinished !== undefined ? `not finished (${job.notFinished.reason})` : job.waiting !== undefined ? `waiting (${job.waiting.kind})` : job.error !== undefined ? "failed" : job.tried ? "unfinished" : "not started");
       const rule = job.message === undefined ? (job.rule ?? job.issueKey) : `${job.rule ?? job.issueKey}: ${job.message}`;
       out.push(`| ${cell(job.repo)} | ${cell(rule)} | ${cell(job.rounds)} | ${cell(gate)} | ${cell(result)} | ${job.prNumber === undefined ? "—" : prRef(job)} |`);
+    }
+    const stories = facts.fixJobs.filter((j) => j.gateStory !== undefined);
+    if (stories.length > 0) {
+      out.push("", "#### Gate rejections", "");
+      for (const job of stories) out.push(`- **${issueName(job)}** (${prRef(job)}): ${job.gateStory}.`);
+    }
+  }
+  if (facts.claims.checked > 0 || facts.claims.contradictions.length > 0 || facts.claims.wrong.length > 0) {
+    out.push("", "### Map and verification", "");
+    out.push(
+      `- Claims checked: ${facts.claims.checked} (${facts.claims.verified} verified, ${facts.claims.unverified.length} unverified)`,
+      `- Contradictions: ${facts.claims.contradictions.length}`,
+      `- Earlier claims proved wrong: ${facts.claims.wrong.length}`,
+    );
+    for (const c of facts.claims.unverified) {
+      out.push(`- Unverified \`${c.file}:${c.line}\` (${c.subject} · ${c.property} = ${c.value}): ${c.reason}`);
     }
   }
   out.push("", "### Timeline", "");
@@ -313,7 +337,7 @@ export function renderReport(facts: NightFacts, options: RenderOptions): Morning
   const wrong = wrongItems(facts, tz);
   const tried = facts.fixJobs.some((j) => j.tried);
   const decisions = decisionItems(facts);
-  const allPassed = tried && decisions.length === 0;
+  const allPassed = tried && decisions.length === 0 && wrong.length === 0;
   const wrongShown =
     wrong.length > 0
       ? list(wrong, MAX_LIST, (n) => `…and ${n} more under "Everything that went wrong" below.`)
