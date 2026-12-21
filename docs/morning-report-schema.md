@@ -31,6 +31,7 @@ Both files are generated deterministically from the same `NightFacts` parsed out
 | `durableRuns` | `{ runId: string, status: string }[]` | Omega durable runs recorded in the log with their latest status. |
 | `sweeps` | `Sweep[]` | Completed SonarQube sweeps. |
 | `fixJobs` | `FixJob[]` | All `sonar-fix:*` jobs seen in the night. |
+| `forYouToDecide` | `Decision[]` | "For you to decide": `{ jobId, repo, issueKey, rule, file, reason, options, prUrl }` of each fix job left for a human. |
 | `restarts` | `Restart[]` | Worker restarts/recoveries detected from `worker-start` events. |
 | `limits` | `LimitWait[]` | Usage/rate-limit waits per job. |
 | `fallbacks` | `Fallback[]` | Switches to the configured fallback model after exceeding `limits.max_wait_minutes`. |
@@ -58,10 +59,13 @@ Both files are generated deterministically from the same `NightFacts` parsed out
 - `prNumber`: `number | null`
 - `prUrl`: `string | null`
 - `rounds`: `number | null`
-- `result`: `string | null` (`"passed"`, `"rejected by gate"`, `"tests failing"`, `"gate timeout"`, or `null`)
+- `result`: `string | null` (`"passed"`, `"rejected by gate"`, `"change rejected"`, `"needs human"`, `"tests failing"`, `"gate timeout"`, or `null`)
+- `decision`: `{ reason: string, options: string[] } | null`, what the fixer left for a human when `result` is `"needs human"`
+- `rejection`: `string[] | null`, why the last change was refused before any push (protected path, new suppression, deleted or skipped test) when `result` is `"change rejected"`
 - `gates`: `{ at: number, atIso: string, round: number, status: string, failing: string[], newIssues: number }[]`
 - `error`: `string | null`
 - `waiting`: `{ kind: "limited" | "held", until: number | null, untilIso: string | null, reason: string } | null`
+- `notFinished`: `{ reason: string, until: number | null, untilIso: string | null } | null`, set when the night ended with the job still in the queue (not a failure)
 
 ### `Restart`
 

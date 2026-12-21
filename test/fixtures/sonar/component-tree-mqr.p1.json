@@ -5,8 +5,8 @@
     "name": "shop",
     "qualifier": "TRK",
     "measures": [
-      { "metric": "reliability_issues", "value": "{\"LOW\":0,\"MEDIUM\":2,\"HIGH\":1,\"INFO\":0,\"BLOCKER\":0,\"total\":3}" },
-      { "metric": "security_issues", "value": "{\"LOW\":0,\"MEDIUM\":0,\"HIGH\":1,\"INFO\":0,\"BLOCKER\":0,\"total\":1}" },
+      { "metric": "software_quality_reliability_issues", "value": "3" },
+      { "metric": "software_quality_security_issues", "value": "1" },
       { "metric": "software_quality_maintainability_issues", "value": "12" },
       { "metric": "coverage", "value": "81.4" },
       { "metric": "cognitive_complexity", "value": "143" },

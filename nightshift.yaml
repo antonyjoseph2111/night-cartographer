@@ -24,6 +24,10 @@ limits:
 #     testCommand: npm ci && npm test  # run with /bin/sh -c in the worktree
 #     defaultBranch: main
 #     cloneUrl: https://github.com/acme/shop.git   # optional; this is the default
+#     issues:                          # optional; which issues may get a fix job, by path glob
+#       include: ["src/**/*.ts"]       # only these files (default: all)
+#       exclude: ["**/migrations/**"]  # never these, even when included; a fix that touches one is rejected
+#     cloneTimeoutMinutes: 20          # optional; for the first (shallow) clone
 repos:
   - name: actual
     fork: antonyjoseph2111/actual
@@ -34,10 +38,17 @@ repos:
     sonarProjectKey: antonyjoseph2111_actual
     cloneUrl: https://github.com/antonyjoseph2111/actual.git
     installCommand: corepack yarn install --immutable
+    cloneTimeoutMinutes: 20
     installTimeoutMinutes: 10
     testTimeoutMinutes: 15
     gateTimeoutMinutes: 30
     maxInFlightPrs: 4
+    issues:
+      include:
+        - "packages/{loot-core,desktop-client,sync-server}/**/*.{ts,tsx,js,jsx,mjs,cjs}"
+      # Shipped migrations must never be edited.
+      exclude:
+        - "**/migrations/**"
     preflightTestCommand: corepack yarn workspace @actual-app/sync-server test
     testCommand: corepack yarn test
     packages:

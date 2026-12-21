@@ -115,9 +115,39 @@ describe("sweep", () => {
     });
   });
 
-  it("treats a 404 on the legacy fallback as a real failure", async () => {
-    const { client } = setup(sweepRoutes([{ path: "api/measures/component_tree", fixture: "metric-not-found.404" }]), 2);
-    await expect(client.sweep("acme_shop")).rejects.toBeInstanceOf(SonarApiError);
+  it("never requests the metrics component_tree refuses", () => {
+    expect(MQR_METRICS).toEqual(["software_quality_reliability_issues", "software_quality_security_issues", "software_quality_maintainability_issues"]);
+  });
+
+  it("falls back to legacy metrics on the real 400 about metric keys", async () => {
+    const { client, messages } = setup(
+      sweepRoutes([
+        { path: "api/measures/component_tree", query: { metricKeys: MQR_KEYS }, fixture: "metrics-not-requestable.400" },
+        { path: "api/measures/component_tree", query: { metricKeys: LEGACY_KEYS }, fixture: "component-tree-legacy" },
+      ]),
+      2,
+    );
+    expect((await client.sweep("acme_legacy")).measures.metricSet).toBe("legacy");
+    expect(messages).toEqual([expect.stringMatching(/MQR metrics unavailable \(.* answered 400: Metrics maintainability_issues.*trying legacy metrics/)]);
+  });
+
+  it.each(["metrics-not-requestable.400", "metric-not-found.404", "bad-gateway.502"])("carries on with the issues when no metrics can be read (%s)", async (name) => {
+    const { client, messages } = setup(sweepRoutes([{ path: "api/measures/component_tree", fixture: name }]), 2);
+    const snapshot = await client.sweep("acme_shop");
+    expect(snapshot.issues).toHaveLength(3);
+    expect(snapshot.measures).toMatchObject({ metricSet: "none", project: { key: "acme_shop", values: {} }, files: [] });
+    expect(messages.at(-1)).toContain("metrics could not be read");
+  });
+
+  it("still fails on a 400 about anything else, and on 403", async () => {
+    const answer = (status: number, msg: string) =>
+      createSonarClient({
+        organization: "acme",
+        http: createSonarHttp(config, async () => ({ status, ok: false, text: async () => JSON.stringify({ errors: [{ msg }] }) })),
+      }).sweep("acme_shop");
+    await expect(answer(400, "The 'metricKeys' parameter is missing")).rejects.toThrow("answered 400: The 'metricKeys' parameter is missing");
+    await expect(answer(400, "Not authorized")).rejects.toThrow("answered 400");
+    await expect(answer(403, "Insufficient privileges")).rejects.toThrow("answered 403");
   });
 
   it("throws other API errors without the token in the message", async () => {

@@ -84,7 +84,7 @@ function mood(facts: NightFacts): string {
   const tried = facts.fixJobs.filter((j) => j.tried).length;
   const fixed = facts.fixJobs.filter((j) => j.result === "passed").length;
   const failures = facts.fixJobs.filter(
-    (j) => j.error !== undefined || j.result === "tests failing" || j.result === "rejected by gate",
+    (j) => j.error !== undefined || j.result === "tests failing" || j.result === "change rejected" || j.result === "rejected by gate",
   ).length;
   if (facts.lines === 0) return "Quiet one.";
   if (tried === 0) return "A quiet night.";
@@ -121,7 +121,12 @@ function shiftBullet(facts: NightFacts, tz: string): string | undefined {
 function timeline(facts: NightFacts, tz: string): Timed[] {
   const t = (ms: number) => formatClock(ms, tz);
   const items: Timed[] = [];
+  // A long night sweeps again and again; a repeat that found nothing new is only in the run facts.
+  const swept = new Set<string>();
   for (const sweep of facts.sweeps) {
+    const repeat = swept.has(sweep.repo);
+    swept.add(sweep.repo);
+    if (repeat && sweep.picked === 0) continue;
     const found = sweep.openIssues === undefined ? "" : `: ${plural(sweep.openIssues, "open issue")}`;
     const picked = sweep.picked === undefined ? "" : `, picked the top ${sweep.picked}`;
     items.push({ at: sweep.at, text: `${t(sweep.at)}: checked SonarQube for ${sweep.repo}${found}${picked}.` });
@@ -191,13 +196,17 @@ function wrongItems(facts: NightFacts, tz: string): string[] {
       const failing = job.gates.at(-1)?.failing ?? [];
       const why = failing.length === 0 ? "" : ` (${failing.join("; ")})`;
       items.push(`${name}: SonarQube still rejected it${rounds}${why}. I closed ${prRef(job)} and kept the branch.`);
+    } else if (job.result === "change rejected") {
+      const why = list(job.rejection ?? ["no reason recorded"], 3, (n) => `and ${n} more`).join("; ");
+      const pr = job.prNumber === undefined ? "I pushed nothing and opened no PR" : `I never pushed that change, closed ${prRef(job)} and kept the branch`;
+      items.push(`${name}: I found no fix that keeps to the rules${rounds}: ${why}. ${pr}.`);
     } else if (job.result === "tests failing") {
       items.push(`${name}: the tests still failed${rounds}, so I never opened a PR.`);
     } else if (job.result === "gate timeout" || job.result === "gate never answered") {
       items.push(`${name}: SonarQube never gave a verdict on ${prRef(job)} in time. It's open, but unchecked.`);
     } else if (job.error !== undefined) {
       items.push(`${name}: failed outright: ${job.error}`);
-    } else if (job.tried && job.result === undefined && job.waiting === undefined) {
+    } else if (job.tried && job.result === undefined && job.waiting === undefined && job.notFinished === undefined) {
       items.push(`${name}: started but never finished, and the log doesn't say why.`);
     }
   }
@@ -220,8 +229,9 @@ function needsYou(facts: NightFacts): string[] {
   const items: string[] = [];
   const green = facts.fixJobs.filter((j) => j.result === "passed" && j.prNumber !== undefined);
   const unchecked = facts.fixJobs.filter((j) => (j.result === "gate timeout" || j.result === "gate never answered") && j.prNumber !== undefined);
-  const closed = facts.fixJobs.filter((j) => j.result === "rejected by gate" && j.prNumber !== undefined);
-  const waiting = facts.fixJobs.filter((j) => j.waiting !== undefined);
+  const closed = facts.fixJobs.filter((j) => (j.result === "rejected by gate" || j.result === "change rejected") && j.prNumber !== undefined);
+  const notFinished = facts.fixJobs.filter((j) => j.notFinished !== undefined).length;
+  const waiting = facts.fixJobs.filter((j) => j.waiting !== undefined && j.notFinished === undefined);
   const failed = facts.fixJobs.filter((j) => j.error !== undefined).length + facts.otherJobs.filter((j) => j.outcome === "failed").length;
   if (green.length > 0) items.push(`Review ${plural(green.length, "PR")} with a green gate (I never merge): ${refs(green)}.`);
   if (unchecked.length > 0) items.push(`Check ${refs(unchecked)} by hand: no gate verdict.`);
@@ -230,9 +240,21 @@ function needsYou(facts: NightFacts): string[] {
     const when = waiting.length === 1 ? "it runs" : "they run";
     items.push(`${plural(waiting.length, "fix job is", "fix jobs are")} still waiting in the queue; ${when} when the worker next starts.`);
   }
+  if (notFinished > 0) items.push(`${plural(notFinished, "fix job")} not finished when the night ended (not failed); still in the queue for the next start.`);
   if (failed > 0) items.push(`Decide whether to re-queue the ${plural(failed, "failed job")}.`);
   if (facts.ending === "no sign-off") items.push("Check whether the worker is still running: it never signed off.");
   return items;
+}
+
+/** One line per fix the fixer left for a human: why, what could be done, and the PR closed for it. */
+function decisionItems(facts: NightFacts): string[] {
+  return facts.fixJobs.flatMap((job) => {
+    if (job.decision === undefined) return [];
+    const where = job.file === undefined ? "" : ` (${job.file})`;
+    const options = job.decision.options.map((option, i) => `(${i + 1}) ${option}`).join(" ");
+    const pr = job.prNumber === undefined ? "No PR." : `I closed ${prRef(job)}.`;
+    return [`**${issueName(job)}**${where}: ${job.decision.reason} Options: ${options} ${pr}`];
+  });
 }
 
 const cell = (value: string | number | undefined): string => {
@@ -252,13 +274,15 @@ function details(facts: NightFacts, events: readonly Timed[], wrong: readonly st
     for (const job of facts.fixJobs) {
       const gate = job.gates.length === 0 ? undefined : job.gates.map((g) => g.status).join(" → ");
       const displayResult = job.result === "gate timeout" ? "gate never answered" : job.result;
-      const result = displayResult ?? (job.waiting !== undefined ? `waiting (${job.waiting.kind})` : job.error !== undefined ? "failed" : job.tried ? "unfinished" : "not started");
+      const result = displayResult ?? (job.notFinished !== undefined ? `not finished (${job.notFinished.reason})` : job.waiting !== undefined ? `waiting (${job.waiting.kind})` : job.error !== undefined ? "failed" : job.tried ? "unfinished" : "not started");
       const rule = job.message === undefined ? (job.rule ?? job.issueKey) : `${job.rule ?? job.issueKey}: ${job.message}`;
       out.push(`| ${cell(job.repo)} | ${cell(rule)} | ${cell(job.rounds)} | ${cell(gate)} | ${cell(result)} | ${job.prNumber === undefined ? "—" : prRef(job)} |`);
     }
   }
   out.push("", "### Timeline", "");
   out.push(...(events.length === 0 ? ["Nothing unusual."] : events.map((e) => `- ${e.text}`)));
+  const decisions = decisionItems(facts);
+  if (decisions.length > MAX_LIST) out.push("", "### Everything for you to decide", "", ...decisions.map((d) => `- ${d}`));
   if (wrong.length > MAX_LIST) out.push("", "### Everything that went wrong", "", ...wrong.map((w) => `- ${w}`));
   out.push("", "### Run facts", "");
   const runs = facts.durableRuns.map((r) => `\`${r.runId}\` (${r.status})`).join(", ");
@@ -288,10 +312,12 @@ export function renderReport(facts: NightFacts, options: RenderOptions): Morning
   const events = timeline(facts, tz);
   const wrong = wrongItems(facts, tz);
   const tried = facts.fixJobs.some((j) => j.tried);
+  const decisions = decisionItems(facts);
+  const allPassed = tried && decisions.length === 0;
   const wrongShown =
     wrong.length > 0
       ? list(wrong, MAX_LIST, (n) => `…and ${n} more under "Everything that went wrong" below.`)
-      : [facts.lines === 0 ? "Nothing, because nothing ran." : tried ? "Nothing I know of: every fix I tried passed the gate and no job failed." : "Nothing I know of: no job failed."];
+      : [facts.lines === 0 ? "Nothing, because nothing ran." : allPassed ? "Nothing I know of: every fix I tried passed the gate and no job failed." : "Nothing I know of: no job failed."];
   const needs = needsYou(facts);
   const main = [
     `# Morning report, ${date}`,
@@ -307,9 +333,12 @@ export function renderReport(facts: NightFacts, options: RenderOptions): Morning
     "",
     ...wrongShown.map((w) => `- ${w}`),
     "",
+    ...(decisions.length === 0
+      ? []
+      : ["## For you to decide", "", ...list(decisions, MAX_LIST, (n) => `…and ${n} more under "Everything for you to decide" below.`).map((d) => `- ${d}`), ""]),
     "## Needs you",
     "",
-    ...(needs.length === 0 ? ["- Nothing. The coffee's all yours."] : needs.map((n) => `- ${n}`)),
+    ...(needs.length === 0 ? [decisions.length === 0 ? "- Nothing. The coffee's all yours." : "- Nothing besides the decisions above."] : needs.map((n) => `- ${n}`)),
     "",
     "— your night shift",
   ].join("\n");

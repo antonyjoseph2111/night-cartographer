@@ -1,9 +1,11 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { DEFAULT_CLONE_TIMEOUT_MS } from "../config/nightshift.js";
 import { gitBin } from "../git-bin.js";
 import { runInGroup } from "../tirion/process-group.js";
 import { tirionEnv } from "../tirion/runner.js";
+import { holdsTests, type AddedLine, type FileChange } from "./change-guard.js";
 
 export interface CommandResult {
   readonly code: number;
@@ -52,18 +54,28 @@ export interface GitContext {
   readonly remoteUrl: string;
   readonly token?: string | undefined;
   readonly timeoutMs?: number;
+  /** For clones and for deepening a shallow one, which may take far longer than other commands. */
+  readonly cloneTimeoutMs?: number;
 }
 
 const IDENTITY = ["-c", "user.name=nightshift", "-c", "user.email=nightshift@users.noreply.github.com"];
 
-/** Runs git in `cwd`; throws with git's stderr (the token never appears: it is in the environment). */
-export async function git(cwd: string, args: readonly string[], context?: GitContext): Promise<string> {
+function runGit(cwd: string, args: readonly string[], context?: GitContext): Promise<CommandResult> {
   const env = { ...tirionEnv(process.env), GIT_TERMINAL_PROMPT: "0", ...(context ? gitAuthEnv(context.remoteUrl, context.token) : {}) };
-  const result = await runCommand(gitBin(), ["-C", cwd, ...args], {
-    env,
-    timeoutMs: context?.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS,
-  });
-  if (result.code !== 0) throw new Error(`git ${args[0] ?? ""} failed (exit ${result.code}): ${result.stderr.trim().slice(0, 500)}`);
+  return runCommand(gitBin(), ["-C", cwd, ...args], { env, timeoutMs: context?.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS });
+}
+
+/** The subcommand in git's arguments, past any `-c key=value` and other global options. */
+const subcommand = (args: readonly string[]): string => args.find((arg, i) => !arg.startsWith("-") && args[i - 1] !== "-c") ?? "";
+
+/** Runs git in `cwd` (so path arguments must be absolute); throws with git's stderr (the token never appears: it is in the environment). */
+export async function git(cwd: string, args: readonly string[], context?: GitContext): Promise<string> {
+  const result = await runGit(cwd, args, context);
+  if (result.code !== 0) {
+    const limit = Math.round((context?.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS) / 1000);
+    const why = result.stderr.trim().slice(0, 500) || (result.code === 137 ? `killed, or timed out after ${limit} s` : "");
+    throw new Error(`git ${subcommand(args)} failed (exit ${result.code}): ${why}`);
+  }
   return result.stdout.trim();
 }
 
@@ -124,6 +136,59 @@ async function runInstallCommand(
 /** Returns the current checked-out branch name in `repoDir`. */
 export const currentBranch = (repoDir: string): Promise<string> => git(repoDir, ["rev-parse", "--abbrev-ref", "HEAD"]);
 
+const cloneTimeout = (context: GitContext): GitContext => ({ ...context, timeoutMs: context.cloneTimeoutMs ?? DEFAULT_CLONE_TIMEOUT_MS });
+
+function isRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+const scratchPrefix = (dest: string): string => `.cloning-${basename(dest)}-`;
+
+/** Removes the scratch directories of clones of `dest` whose process is gone (a worker killed mid-clone). */
+function removeDeadClones(dest: string): void {
+  const prefix = scratchPrefix(dest);
+  for (const name of readdirSync(dirname(dest))) {
+    const owner = name.startsWith(prefix) ? /^(\d+)-[A-Za-z0-9]{6}$/.exec(name.slice(prefix.length))?.[1] : undefined;
+    if (owner !== undefined && !isRunning(Number(owner))) rmSync(join(dirname(dest), name), { recursive: true, force: true, maxRetries: 3 });
+  }
+}
+
+/**
+ * A shallow, single-branch clone at `path`. It is made in a scratch directory next to `path` and moved
+ * there when complete: `path` never holds a partial clone, and clearing up after a failed or killed one
+ * only ever removes that scratch directory.
+ */
+async function cloneShallow(path: string, defaultBranch: string, context: GitContext, extra: readonly string[] = []): Promise<void> {
+  const dest = resolve(path);
+  mkdirSync(dirname(dest), { recursive: true });
+  if (existsSync(dest) && readdirSync(dest).length > 0) throw new Error(`cannot clone into ${dest}: it is not empty and not a git checkout; move it away`);
+  removeDeadClones(dest);
+  const scratch = mkdtempSync(join(dirname(dest), `${scratchPrefix(dest)}${process.pid}-`));
+  try {
+    const partial = join(scratch, "repo");
+    const flags = ["--quiet", "--depth", "1", "--single-branch", "--no-tags", ...extra, "--branch", defaultBranch];
+    await git(dirname(dest), ["clone", ...flags, context.remoteUrl, partial], cloneTimeout(context));
+    renameSync(partial, dest);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true, maxRetries: 3 });
+  }
+}
+
+const branchRefspec = (branch: string): string => `+refs/heads/${branch}:refs/remotes/origin/${branch}`;
+
+/**
+ * Fetches `origin/<defaultBranch>`. Without `--depth` on purpose: in a shallow clone git then fetches only
+ * the commits since the last fetch and keeps them connected, so older fix branches keep their merge base.
+ */
+async function fetchBranch(repoDir: string, defaultBranch: string, context: GitContext): Promise<void> {
+  await git(repoDir, ["fetch", "--quiet", "--no-tags", "origin", branchRefspec(defaultBranch)], context);
+}
+
 /**
  * Ensures a prepared base checkout exists at `basePath` on `defaultBranch` with dependencies installed.
  * Re-runs `install.command` only when `node_modules` is missing or the lockfile changed.
@@ -135,10 +200,9 @@ export async function ensureBaseCheckout(
   install?: InstallSpec,
 ): Promise<{ installed: boolean }> {
   if (!existsSync(join(basePath, ".git"))) {
-    mkdirSync(dirname(basePath), { recursive: true });
-    await git(dirname(basePath), ["clone", "--quiet", "--branch", defaultBranch, context.remoteUrl, basePath], context);
+    await cloneShallow(basePath, defaultBranch, context);
   } else {
-    await git(basePath, ["fetch", "--quiet", "origin", `+refs/heads/${defaultBranch}:refs/remotes/origin/${defaultBranch}`], context);
+    await fetchBranch(basePath, defaultBranch, context);
     await git(basePath, ["checkout", "--quiet", "-B", defaultBranch, `origin/${defaultBranch}`]);
   }
   if (install === undefined) return { installed: false };
@@ -188,14 +252,71 @@ export async function ensureWorktreeInstalled(
   return { installed: true };
 }
 
-/** File paths changed on HEAD relative to `baseRef`. */
-export async function changedFilesBetween(worktree: string, baseRef: string): Promise<string[]> {
-  let out: string;
-  try {
-    out = await git(worktree, ["diff", "--name-only", `${baseRef}...HEAD`]);
-  } catch {
-    out = await git(worktree, ["diff", "--name-only", `${baseRef}..HEAD`]);
+/** How a shallow clone is deepened, step by step, until the merge base shows up. */
+const DEEPEN_STEPS = ["--deepen=50", "--deepen=500", "--unshallow"] as const;
+
+/**
+ * The commit HEAD branched off `origin/<defaultBranch>` at. A shallow clone may not hold it, so history is
+ * then fetched until it does. Throws when there is none: a diff against anything else would be wrong.
+ */
+export async function mergeBase(worktree: string, defaultBranch: string, context?: GitContext): Promise<string> {
+  const baseRef = `origin/${defaultBranch}`;
+  const find = async (): Promise<string | undefined> => {
+    const result = await runGit(worktree, ["merge-base", baseRef, "HEAD"]);
+    if (result.code > 1) throw new Error(`git merge-base failed (exit ${result.code}): ${result.stderr.trim().slice(0, 500)}`);
+    return result.code === 0 ? result.stdout.trim() : undefined;
+  };
+  let found = await find();
+  for (const step of DEEPEN_STEPS) {
+    if (found !== undefined || (await git(worktree, ["rev-parse", "--is-shallow-repository"])) !== "true") break;
+    await git(worktree, ["fetch", "--quiet", "--no-tags", step, "origin", branchRefspec(defaultBranch)], cloneTimeout(context ?? { remoteUrl: "" }));
+    found = await find();
   }
+  if (found === undefined) throw new Error(`HEAD and ${baseRef} have no common commit`);
+  return found;
+}
+
+/** The added and removed lines of one file's `--unified=0` patch. */
+export function parsePatch(patch: string): { added: AddedLine[]; removed: string[] } {
+  const added: AddedLine[] = [];
+  const removed: string[] = [];
+  let line = 0;
+  let inHunk = false;
+  for (const text of patch.split("\n")) {
+    const hunk = /^@@ -\S+ \+(\d+)/.exec(text);
+    if (hunk !== null) {
+      line = Number(hunk[1]);
+      inHunk = true;
+    } else if (text.startsWith("diff --git ")) inHunk = false;
+    else if (inHunk && text.startsWith("+")) added.push({ line: line++, text: text.slice(1) });
+    else if (inHunk && text.startsWith("-")) removed.push(text.slice(1));
+  }
+  return { added, removed };
+}
+
+/** Everything committed on HEAD since `base`, file by file; settings in the repo cannot hide a file's diff. */
+export async function readChanges(worktree: string, base: string): Promise<FileChange[]> {
+  const fields = (await git(worktree, ["diff", "--no-renames", "--name-status", "-z", base, "HEAD"])).split("\0");
+  const changes: FileChange[] = [];
+  for (let i = 0; i + 1 < fields.length; i += 2) {
+    const status = fields[i] ?? "";
+    const path = fields[i + 1] ?? "";
+    const patch = await git(worktree, ["--literal-pathspecs", "diff", "--no-renames", "--unified=0", "--text", "--no-color", "--no-ext-diff", "--no-textconv", base, "HEAD", "--", path]);
+    const read = holdsTests(path);
+    changes.push({
+      path,
+      status,
+      ...parsePatch(patch),
+      ...(read && status !== "A" ? { before: await git(worktree, ["show", `${base}:${path}`]) } : {}),
+      ...(read && status !== "D" ? { after: await git(worktree, ["show", `HEAD:${path}`]) } : {}),
+    });
+  }
+  return changes;
+}
+
+/** File paths changed on HEAD since it branched off `origin/<defaultBranch>`. */
+export async function changedFilesBetween(worktree: string, defaultBranch: string, context?: GitContext): Promise<string[]> {
+  const out = await git(worktree, ["diff", "--name-only", await mergeBase(worktree, defaultBranch, context), "HEAD"]);
   return out
     .split("\n")
     .map((line) => line.trim())
@@ -205,10 +326,9 @@ export async function changedFilesBetween(worktree: string, baseRef: string): Pr
 /** A clone of the fork with `origin/<defaultBranch>` fetched, created on first use. */
 export async function ensureClone(clonePath: string, defaultBranch: string, context: GitContext): Promise<void> {
   if (!existsSync(join(clonePath, ".git"))) {
-    mkdirSync(dirname(clonePath), { recursive: true });
-    await git(dirname(clonePath), ["clone", "--quiet", "--no-checkout", context.remoteUrl, clonePath], context);
+    await cloneShallow(clonePath, defaultBranch, context, ["--no-checkout"]);
   }
-  await git(clonePath, ["fetch", "--quiet", "origin", `+refs/heads/${defaultBranch}:refs/remotes/origin/${defaultBranch}`], context);
+  await fetchBranch(clonePath, defaultBranch, context);
 }
 
 const branchExists = async (clonePath: string, branch: string): Promise<boolean> =>
@@ -245,6 +365,12 @@ export async function commitAll(worktree: string, message: string): Promise<bool
   return true;
 }
 
+/** Replaces the commits since `sha` by one with the same end result, so what they undid is never pushed. */
+export async function squashOnto(worktree: string, sha: string, message: string): Promise<void> {
+  await git(worktree, ["reset", "--soft", sha]);
+  await commitAll(worktree, message);
+}
+
 /** Resets the worktree to `sha` and removes untracked files (a fix attempt's leftovers). */
 export async function resetTo(worktree: string, sha: string): Promise<void> {
   await git(worktree, ["reset", "--hard", "--quiet", sha]);
@@ -253,10 +379,11 @@ export async function resetTo(worktree: string, sha: string): Promise<void> {
 
 /**
  * Pushes HEAD to `branch` on origin. `--force-with-lease`: the branch is nightshift's own, and a fix
- * round re-run after a restart may replace a commit an interrupted attempt already pushed.
+ * round re-run after a restart may replace a commit an interrupted attempt already pushed. The lease is
+ * the remote-tracking ref, which a single-branch clone only keeps for our branch with this refspec added.
  */
 export async function pushBranch(worktree: string, branch: string, context: GitContext): Promise<void> {
-  await git(worktree, ["push", "--quiet", "--force-with-lease", "origin", `HEAD:refs/heads/${branch}`], context);
+  await git(worktree, ["-c", `remote.origin.fetch=${branchRefspec(branch)}`, "push", "--quiet", "--force-with-lease", "origin", `HEAD:refs/heads/${branch}`], context);
 }
 
 export interface TestRun {

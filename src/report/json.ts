@@ -24,6 +24,8 @@ export interface MorningReportFixJobJson {
   readonly prUrl: string | null;
   readonly rounds: number | null;
   readonly result: string | null;
+  readonly rejection: readonly string[] | null;
+  readonly decision: { readonly reason: string; readonly options: readonly string[] } | null;
   readonly gates: readonly MorningReportGateJson[];
   readonly error: string | null;
   readonly waiting: {
@@ -32,6 +34,23 @@ export interface MorningReportFixJobJson {
     readonly untilIso: string | null;
     readonly reason: string;
   } | null;
+  readonly notFinished: {
+    readonly reason: string;
+    readonly until: number | null;
+    readonly untilIso: string | null;
+  } | null;
+}
+
+export interface MorningReportDecisionJson {
+  readonly jobId: string;
+  readonly repo: string;
+  readonly issueKey: string;
+  readonly rule: string | null;
+  readonly file: string | null;
+  readonly reason: string;
+  readonly options: readonly string[];
+  /** The PR that was closed for it, when one had been opened. */
+  readonly prUrl: string | null;
 }
 
 export interface MorningReportSweepJson {
@@ -105,6 +124,8 @@ export interface MorningReportFactsJson {
   readonly durableRuns: readonly { readonly runId: string; readonly status: string }[];
   readonly sweeps: readonly MorningReportSweepJson[];
   readonly fixJobs: readonly MorningReportFixJobJson[];
+  /** "For you to decide": the fix jobs that ended with `needs human`. */
+  readonly forYouToDecide: readonly MorningReportDecisionJson[];
   readonly restarts: readonly MorningReportRestartJson[];
   readonly limits: readonly MorningReportLimitWaitJson[];
   readonly fallbacks: readonly MorningReportFallbackJson[];
@@ -153,6 +174,8 @@ function serializeFixJob(job: FixJob): MorningReportFixJobJson {
     prUrl: strOrNull(job.prUrl),
     rounds: numOrNull(job.rounds),
     result: strOrNull(job.result),
+    rejection: job.rejection === undefined ? null : [...job.rejection],
+    decision: job.decision === undefined ? null : { reason: job.decision.reason, options: [...job.decision.options] },
     gates: job.gates.map(serializeGate),
     error: strOrNull(job.error),
     waiting:
@@ -164,7 +187,21 @@ function serializeFixJob(job: FixJob): MorningReportFixJobJson {
             untilIso: isoOrNull(job.waiting.until),
             reason: job.waiting.reason,
           },
+    notFinished:
+      job.notFinished === undefined
+        ? null
+        : {
+            reason: job.notFinished.reason,
+            until: numOrNull(job.notFinished.until),
+            untilIso: isoOrNull(job.notFinished.until),
+          },
   };
+}
+
+function serializeDecision(job: FixJob): MorningReportDecisionJson[] {
+  if (job.decision === undefined) return [];
+  const { reason, options } = job.decision;
+  return [{ jobId: job.jobId, repo: job.repo, issueKey: job.issueKey, rule: strOrNull(job.rule), file: strOrNull(job.file), reason, options: [...options], prUrl: strOrNull(job.prUrl) }];
 }
 
 function serializeSweep(sweep: Sweep): MorningReportSweepJson {
@@ -266,6 +303,7 @@ export function toMorningReportJson(facts: NightFacts, options: MorningReportJso
       durableRuns: facts.durableRuns.map((r) => ({ ...r })),
       sweeps: facts.sweeps.map(serializeSweep),
       fixJobs: facts.fixJobs.map(serializeFixJob),
+      forYouToDecide: facts.fixJobs.flatMap((job) => serializeDecision(job)),
       restarts: facts.restarts.map(serializeRestart),
       limits: facts.limits.map(serializeLimit),
       fallbacks: facts.fallbacks.map(serializeFallback),

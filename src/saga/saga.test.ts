@@ -1,6 +1,7 @@
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { InMemoryOmegaDurableTaskJournalStore, runOmegaDurableTaskEpoch } from "@future-agi/omega-core";
-import { waitFor } from "../test-helpers.js";
+import { FileOmegaDurableTaskJournalStore, InMemoryOmegaDurableTaskJournalStore, runOmegaDurableTaskEpoch } from "@future-agi/omega-core";
+import { tempDir, waitFor } from "../test-helpers.js";
 import { StepParked, interruptedSteps, runSaga, toOmegaSteps, type SagaStep } from "./saga.js";
 
 function recordingSteps(ids: readonly string[]) {
@@ -23,7 +24,7 @@ const ids = ["a", "b", "c"];
 const task = { taskId: "task-1", epochId: "epoch-1" };
 
 describe("runSaga with a parked step", () => {
-  it("rethrows the park, leaves the step started, then compensates and re-runs only that step", async () => {
+  it("rethrows the park, leaves the step started, then re-runs only that step, with nothing reported as undone", async () => {
     const journal = new InMemoryOmegaDurableTaskJournalStore();
     const { steps, runs, compensations } = recordingSteps(ids);
     let parkNext = true;
@@ -47,9 +48,59 @@ describe("runSaga with a parked step", () => {
     const { receipt, compensated } = await runSaga({ ...task, steps: sagaSteps, journal });
     expect(receipt.status).toBe("succeeded");
     expect(receipt.counts.replayed).toBe(1);
-    expect(compensated).toEqual(["b"]);
-    expect(compensations.map((c) => c.stepId)).toEqual(["b"]);
+    expect(compensated).toEqual([]);
+    // the step is still cleaned up before it runs again, and told that it only waited
+    expect(compensations).toEqual([expect.objectContaining({ stepId: "b", afterWait: true })]);
     expect(runs).toEqual(["a", "b", "c"]);
+  });
+
+  /** Runs the saga over a journal file, as a new process would; step `b` does what `b` says. */
+  function process(journalFile: string, b: "parks" | "is cut off" | "finishes") {
+    const { steps, compensations } = recordingSteps(ids);
+    let reached = false;
+    const middle: SagaStep = {
+      ...(steps[1] as SagaStep),
+      run: (context) => {
+        reached = true;
+        if (b === "parks") throw new StepParked("waiting", 1);
+        return b === "is cut off" ? new Promise<never>(() => {}) : (steps[1] as SagaStep).run(context);
+      },
+    };
+    const done = runSaga({ ...task, steps: [steps[0] as SagaStep, middle, steps[2] as SagaStep], journal: new FileOmegaDurableTaskJournalStore(journalFile) });
+    return { done, compensations, reached: () => reached };
+  }
+
+  async function cutOff(journalFile: string): Promise<void> {
+    const run = process(journalFile, "is cut off");
+    void run.done;
+    await waitFor(run.reached);
+  }
+
+  const journalFile = () => join(tempDir(), "journal.jsonl");
+  const park = (file: string) => expect(process(file, "parks").done).rejects.toThrow("waiting");
+
+  it("remembers a wait across restarts, however often the step waits", async () => {
+    const file = journalFile();
+    await park(file);
+    await park(file);
+    expect((await process(file, "finishes").done).compensated).toEqual([]);
+  });
+
+  it("still reports a step cut off while it ran again after a wait", async () => {
+    const file = journalFile();
+    await park(file);
+    await cutOff(file);
+    const run = process(file, "finishes");
+    expect((await run.done).compensated).toEqual(["b"]);
+    expect(run.compensations[0]?.afterWait).toBeUndefined();
+  });
+
+  it("still reports an interruption that was followed by a wait", async () => {
+    const file = journalFile();
+    await cutOff(file);
+    await park(file);
+    await park(file);
+    expect((await process(file, "finishes").done).compensated).toEqual(["b"]);
   });
 
   it("StepParked has a default note", () => {

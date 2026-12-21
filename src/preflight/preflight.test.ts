@@ -1,7 +1,9 @@
 import { chmodSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { fixture } from "../../test/fixtures/sonar/fake-fetch.js";
 import {
+  DEFAULT_CLONE_TIMEOUT_MS,
   DEFAULT_GATE_TIMEOUT_MS,
   DEFAULT_INSTALL_TIMEOUT_MS,
   DEFAULT_MAX_IN_FLIGHT_PRS,
@@ -42,7 +44,7 @@ const SAMPLE_CONFIG: NightshiftConfig = {
       defaultBranch: "main",
       cloneUrl: "https://github.com/acme/shop.git",
       packages: [],
-      installTimeoutMs: DEFAULT_INSTALL_TIMEOUT_MS,
+      cloneTimeoutMs: DEFAULT_CLONE_TIMEOUT_MS, installTimeoutMs: DEFAULT_INSTALL_TIMEOUT_MS,
       testTimeoutMs: DEFAULT_TEST_TIMEOUT_MS,
       gateTimeoutMs: DEFAULT_GATE_TIMEOUT_MS,
       maxInFlightPrs: DEFAULT_MAX_IN_FLIGHT_PRS,
@@ -76,7 +78,8 @@ function passingDeps(omegaHome: string): PreflightDeps {
     sonarFetch: async (url) => {
       const path = new URL(url).pathname.replace(/^\/+/, "");
       if (path === "api/authentication/validate") return { status: 200, ok: true, text: async () => '{"valid":true}' };
-      if (path === "api/issues/search") return { status: 200, ok: true, text: async () => '{"total":0,"issues":[]}' };
+      if (path === "api/issues/search") return { status: 200, ok: true, text: async () => '{"total":1,"issues":[{"key":"A","component":"acme_shop:src/a.ts"}]}' };
+      if (path === "api/measures/component_tree" || path === "api/hotspots/search") return { status: 200, ok: true, text: async () => "{}" };
       return { status: 404, ok: false, text: async () => "" };
     },
     githubFetch: async (url) => {
@@ -362,6 +365,40 @@ describe("runPreflight", () => {
     expect(ghNetworkErr.checks.find((c) => c.name === "repo-tests")?.detail).not.toContain("secret-gh-token");
   });
 
+  it("sweeps each repo for real and fails when a sweep errors or finds no eligible issue", async () => {
+    const base = passingDeps(tempDir());
+    const [shop] = SAMPLE_CONFIG.repos;
+    const sonarCheck = async (over: Partial<PreflightDeps>) => (await runPreflight(parsePreflightArgs([]), { ...base, ...over })).checks.find((c) => c.name === "sonar");
+    const withIssues = (issues: { include?: string[]; exclude?: string[] }) => ({ loadConfig: () => ({ ...SAMPLE_CONFIG, repos: [{ ...shop!, issues }] }) });
+    const answering = (route: string, status: number, body: string): Partial<PreflightDeps> => ({
+      sonarFetch: async (url, init) => (url.includes(route) ? { status, ok: status < 300, text: async () => body } : base.sonarFetch!(url, init)),
+    });
+
+    const paths: string[] = [];
+    const ok = await sonarCheck({
+      sonarFetch: async (url, init) => {
+        paths.push(new URL(url).pathname);
+        return base.sonarFetch!(url, init);
+      },
+    });
+    expect(ok).toMatchObject({ ok: true, detail: "authenticated (acme); swept shop: 1 eligible issue(s) (1 open, 0 left out by the issues filter; metrics: none)" });
+    expect(paths).toEqual(expect.arrayContaining(["/api/measures/component_tree", "/api/issues/search", "/api/hotspots/search"]));
+
+    expect(await sonarCheck(withIssues({ include: ["src/**"] }))).toMatchObject({ ok: true });
+    expect(await sonarCheck(withIssues({ exclude: ["src/**"] }))).toMatchObject({
+      ok: false,
+      detail: "shop: sweep found no eligible issues (1 open, 1 left out by the issues filter)",
+    });
+    // files a sweep always skips do not count as eligible either
+    expect(await sonarCheck(answering("issues/search", 200, '{"total":1,"issues":[{"key":"A","component":"p:dist/a.js"}]}'))).toMatchObject({ ok: false });
+    expect(await sonarCheck(answering("component_tree", 400, '{"errors":[{"msg":"bad parameter"}]}'))).toMatchObject({
+      ok: false,
+      detail: "shop: sweep failed: sonar api/measures/component_tree answered 400: bad parameter",
+    });
+    expect(await sonarCheck(answering("component_tree", 400, fixture("metrics-not-requestable.400")))).toMatchObject({ ok: true });
+    expect(await sonarCheck(answering("issues/search", 500, "down"))).toMatchObject({ ok: false, detail: expect.stringContaining("sweep failed") });
+  });
+
   it("verifies monorepo base checkout on master, install command, and one package's tests", async () => {
     const omegaHome = tempDir();
     const dataDir = tempDir();
@@ -387,7 +424,7 @@ describe("runPreflight", () => {
               commands: ["corepack yarn workspace @actual-app/sync-server test"],
             },
           ],
-          installTimeoutMs: DEFAULT_INSTALL_TIMEOUT_MS,
+          cloneTimeoutMs: DEFAULT_CLONE_TIMEOUT_MS, installTimeoutMs: DEFAULT_INSTALL_TIMEOUT_MS,
           testTimeoutMs: DEFAULT_TEST_TIMEOUT_MS,
           gateTimeoutMs: DEFAULT_GATE_TIMEOUT_MS,
           maxInFlightPrs: DEFAULT_MAX_IN_FLIGHT_PRS,
@@ -434,13 +471,41 @@ describe("runPreflight", () => {
     expect(ok.ok).toBe(true);
     expect(tested).toEqual([{ dir: baseCheckout, cmd: "corepack yarn workspace @actual-app/sync-server test" }]);
 
-    // Missing base checkout fails
+    // A missing base checkout is created (clone + install), and not installed a second time
+    const installs = () => cmds.filter((c) => c.startsWith("/bin/sh")).length;
+    const installsBefore = installs();
+    const ensured: unknown[] = [];
     const missingBase = await runPreflight(parsePreflightArgs(["--data", dataDir]), {
       ...deps,
       pathExists: () => false,
+      ensureCheckout: async (...args) => {
+        ensured.push(args);
+        return { installed: true };
+      },
     });
-    expect(missingBase.ok).toBe(false);
-    expect(missingBase.checks.find((c) => c.name === "repo-tests")?.detail).toContain("base checkout missing");
+    expect(missingBase.ok).toBe(true);
+    expect(ensured).toEqual([
+      [
+        baseCheckout,
+        "master",
+        { remoteUrl: "https://github.com/antonyjoseph2111/actual.git", token: "secret-gh-token", cloneTimeoutMs: DEFAULT_CLONE_TIMEOUT_MS },
+        { command: "corepack yarn install --immutable", timeoutMs: DEFAULT_INSTALL_TIMEOUT_MS },
+      ],
+    ]);
+    expect(installs()).toBe(installsBefore);
+    expect(missingBase.report).toContain("created base checkout for actual");
+    expect(missingBase.report).not.toContain("secret-gh-token");
+
+    // When creating it fails, the check fails without showing the token in any form
+    const basic = Buffer.from("x-access-token:secret-gh-token").toString("base64");
+    const cloneFails = await runPreflight(parsePreflightArgs(["--data", dataDir]), {
+      ...deps,
+      pathExists: () => false,
+      ensureCheckout: () => Promise.reject(new Error(`git clone failed: secret-gh-token ${basic}`)),
+    });
+    expect(cloneFails.ok).toBe(false);
+    expect(cloneFails.checks.find((c) => c.name === "repo-tests")?.detail).toBe("actual: git clone failed: *** ***");
+    expect(cloneFails.report).not.toContain(basic);
 
     // Wrong branch (e.g. main instead of master) fails
     const wrongBranch = await runPreflight(parsePreflightArgs(["--data", dataDir]), {

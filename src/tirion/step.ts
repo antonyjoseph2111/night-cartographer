@@ -120,10 +120,14 @@ export function tirionStep(options: TirionStepOptions): SagaStep {
         await wait(delay(attempt));
       }
     },
-    compensate: ({ idempotencyKey }) => {
+    compensate: ({ idempotencyKey, afterWait }) => {
       const killed = killRecordedGroup(pidFilePath(options.stateDir, idempotencyKey));
       resetWorktree(options.worktree);
-      options.log?.(`${options.stepId}: compensated (${killed ? "killed leftover tirion group, " : ""}reset and cleaned ${options.worktree})`);
+      options.log?.(
+        afterWait
+          ? `${options.stepId}: carrying on after the wait, from a clean ${options.worktree}`
+          : `${options.stepId}: compensated (${killed ? "killed leftover tirion group, " : ""}reset and cleaned ${options.worktree})`,
+      );
     },
   };
 }

@@ -31,6 +31,14 @@ export interface RunLogEvent {
   readonly error?: string;
 }
 
+/** A job still in the queue when a night run ended: not a failure, it runs again on a later start. */
+export interface NotFinishedJob {
+  readonly jobId: string;
+  /** What it was waiting for, or `not started`. */
+  readonly reason: string;
+  readonly until?: string;
+}
+
 /** What the worker itself did, next to the step events of its jobs. */
 export type WorkerLogEvent =
   | {
@@ -38,6 +46,8 @@ export type WorkerLogEvent =
       readonly at: string;
       readonly workerId: string;
       readonly night: string;
+      /** When a night run (`--run-hours`) stops starting new jobs. */
+      readonly deadline?: string;
       /** Jobs a dead worker left leased, returned to the queue by this start. */
       readonly recoveredJobs: readonly string[];
       readonly budgetUsed: number;
@@ -72,6 +82,24 @@ export type WorkerLogEvent =
       readonly until?: string;
       readonly why?: string;
       readonly compensated?: readonly string[];
+    }
+  | {
+      /** Heartbeat of a night run with nothing to do right now. */
+      readonly kind: "night-wait";
+      readonly at: string;
+      readonly waitingFor: string;
+      readonly until: string;
+    }
+  | {
+      readonly kind: "night-note";
+      readonly at: string;
+      readonly message: string;
+    }
+  | {
+      readonly kind: "night-end";
+      readonly at: string;
+      readonly deadline: string;
+      readonly notFinished: readonly NotFinishedJob[];
     };
 
 export type RunLogLine = RunLogEvent | WorkerLogEvent;
@@ -151,7 +179,7 @@ const num = (value: JsonValue | undefined): number | null => (typeof value === "
 /** Result keys copied into an event's `data`: small facts the morning report reads. */
 const DATA_KEYS = [
   "repo", "rule", "message", "file", "issue", "pr_url", "rounds", "round", "fallback",
-  "issues", "picked", "enqueued", "passed", "no_change", "exit_code", "reused",
+  "issues", "left_out", "picked", "enqueued", "passed", "no_change", "rejected", "needs_human", "exit_code", "reused",
 ] as const;
 
 /** The report-friendly part of a step result; failing gate conditions become `failing`, new issues a count. */

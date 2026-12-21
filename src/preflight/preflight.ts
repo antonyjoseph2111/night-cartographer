@@ -3,14 +3,17 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { parseFlags } from "../cli/flags.js";
 import { describeModel, loadNightshiftConfig, type NightshiftConfig, type RepoConfig } from "../config/nightshift.js";
-import { gitAuthEnv, runCommand, runTests, type CommandResult, type TestRun } from "../gatekeeper/git.js";
+import { ensureBaseCheckout, gitAuthEnv, runCommand, runTests, type CommandResult, type TestRun } from "../gatekeeper/git.js";
 import { safeId } from "../gatekeeper/sonar-fix.js";
 import { resolveGitBin } from "../git-bin.js";
 import { GITHUB_API_URL, githubErrorDetail } from "../github/client.js";
 import { checkTimeZone } from "../report/render.js";
+import { createSonarClient, type SonarClient } from "../sonar/client.js";
 import { loadSonarConfig } from "../sonar/config.js";
 import { createSonarHttp, type SonarFetch } from "../sonar/http.js";
+import { filterIssues } from "../sonar/issue-filter.js";
 import { trimTrailingSlashes } from "../sonar/strings.js";
+import { isExcludedIssuePath } from "../sonar/top-issues.js";
 import { tirionEnv } from "../tirion/runner.js";
 
 export const DEFAULT_MIN_FREE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
@@ -86,6 +89,15 @@ export interface PreflightDeps {
   readonly loadConfig?: (path: string) => NightshiftConfig;
   readonly configExists?: (path: string) => boolean;
   readonly pathExists?: (path: string) => boolean;
+  /** Clones and installs a missing base checkout. */
+  readonly ensureCheckout?: typeof ensureBaseCheckout;
+}
+
+/** `text` without the token, in plain form or as the basic-auth value git is given. */
+export function redactToken(text: string, token: string | undefined): string {
+  if (!token) return text;
+  const basic = Buffer.from(`x-access-token:${token}`).toString("base64");
+  return text.replaceAll(token, "***").replaceAll(basic, "***");
 }
 
 const realGithubFetch: PreflightHttpFetch = (url, init) => fetch(url, init);
@@ -202,6 +214,20 @@ async function checkTirionProfiles(
   }
 }
 
+/** One real, read-only sweep of a repo, as the night does it; says what it found or what is wrong. */
+async function checkSweep(repo: RepoConfig, sonar: SonarClient): Promise<{ ok: boolean; detail: string }> {
+  try {
+    const { issues, measures } = await sonar.sweep(repo.sonarProjectKey);
+    const { eligible, leftOut } = filterIssues(issues, repo.issues);
+    const usable = eligible.filter((issue) => !isExcludedIssuePath(issue.path)).length;
+    const found = `${issues.length} open, ${leftOut} left out by the issues filter`;
+    if (usable === 0) return { ok: false, detail: `${repo.name}: sweep found no eligible issues (${found})` };
+    return { ok: true, detail: `${repo.name}: ${usable} eligible issue(s) (${found}; metrics: ${measures.metricSet})` };
+  } catch (error) {
+    return { ok: false, detail: `${repo.name}: sweep failed: ${error instanceof Error ? error.message : String(error)}` };
+  }
+}
+
 async function checkSonarAccess(
   config: NightshiftConfig,
   env: Readonly<Record<string, string | undefined>>,
@@ -222,18 +248,16 @@ async function checkSonarAccess(
     if (auth?.valid !== true) {
       return { name: "sonar", ok: false, detail: "SONAR_TOKEN failed authentication validation" };
     }
-    for (const repo of config.repos) {
-      await http.get("api/issues/search", {
-        organization: sonarCfg.organization,
-        componentKeys: repo.sonarProjectKey,
-        ps: 1,
-        p: 1,
-      });
-    }
+    // The sweeps get the night's own HTTP timeout, not the short preflight one.
+    const sonar = createSonarClient({ http: createSonarHttp(sonarCfg, sonarFetch), organization: sonarCfg.organization });
+    const sweeps: { ok: boolean; detail: string }[] = [];
+    for (const repo of config.repos) sweeps.push(await checkSweep(repo, sonar));
+    const failed = sweeps.filter((sweep) => !sweep.ok);
+    if (failed.length > 0) return { name: "sonar", ok: false, detail: failed.map((sweep) => sweep.detail).join("; ") };
     return {
       name: "sonar",
       ok: true,
-      detail: `authenticated (${sonarCfg.organization}); verified ${config.repos.length} project(s)`,
+      detail: `authenticated (${sonarCfg.organization}); swept ${sweeps.map((sweep) => sweep.detail).join("; ")}`,
     };
   } catch (error) {
     return { name: "sonar", ok: false, detail: error instanceof Error ? error.message : String(error) };
@@ -359,6 +383,7 @@ async function checkRepoTests(
   runCmd: NonNullable<PreflightDeps["runCmd"]>,
   runRepoTests: NonNullable<PreflightDeps["runRepoTests"]>,
   pathExists: (path: string) => boolean,
+  ensureCheckout: typeof ensureBaseCheckout,
 ): Promise<PreflightCheck> {
   if (config.repos.length === 0) {
     return { name: "repo-tests", ok: false, detail: "no repos configured in nightshift.yaml" };
@@ -366,15 +391,18 @@ async function checkRepoTests(
   if (!gitBinPath) return { name: "repo-tests", ok: false, detail: "git binary unavailable" };
   const token = env["GITHUB_TOKEN"]?.trim();
   const problems: string[] = [];
+  const created: string[] = [];
   for (const repo of config.repos) {
     const baseCheckout = join(dataDir, "repos", safeId(repo.name));
     const useBaseCheckout =
       repo.installCommand !== undefined || (repo.packages?.length ?? 0) > 0 || pathExists(join(baseCheckout, ".git"));
     if (useBaseCheckout) {
       try {
-        if (!pathExists(join(baseCheckout, ".git"))) {
-          problems.push(`${repo.name}: base checkout missing at ${baseCheckout} (expected ${repo.defaultBranch})`);
-          continue;
+        const missing = !pathExists(join(baseCheckout, ".git"));
+        if (missing) {
+          const install = repo.installCommand === undefined ? undefined : { command: repo.installCommand, timeoutMs: repo.installTimeoutMs };
+          await ensureCheckout(baseCheckout, repo.defaultBranch, { remoteUrl: repo.cloneUrl, token, cloneTimeoutMs: repo.cloneTimeoutMs }, install);
+          created.push(repo.name);
         }
         const branchRes = await runCmd(gitBinPath, ["-C", baseCheckout, "rev-parse", "--abbrev-ref", "HEAD"], {
           env: tirionEnv(env as NodeJS.ProcessEnv),
@@ -385,7 +413,7 @@ async function checkRepoTests(
           problems.push(`${repo.name}: base checkout at ${baseCheckout} is on "${branch || "unknown"}", expected ${repo.defaultBranch}`);
           continue;
         }
-        if (repo.installCommand !== undefined) {
+        if (repo.installCommand !== undefined && !missing) {
           const installRes = await runCmd("/bin/sh", ["-c", repo.installCommand], {
             cwd: baseCheckout,
             env: tirionEnv(env as NodeJS.ProcessEnv),
@@ -404,7 +432,7 @@ async function checkRepoTests(
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        problems.push(`${repo.name}: ${token ? message.split(token).join("***") : message}`);
+        problems.push(`${repo.name}: ${redactToken(message, token)}`);
       }
       continue;
     }
@@ -414,14 +442,14 @@ async function checkRepoTests(
     try {
       const cloned = await runCmd(
         gitBinPath,
-        ["clone", "--quiet", "--branch", repo.defaultBranch, "--single-branch", "--depth", "1", repo.cloneUrl, cloneDir],
+        ["clone", "--quiet", "--branch", repo.defaultBranch, "--single-branch", "--no-tags", "--depth", "1", repo.cloneUrl, cloneDir],
         {
           env: {
             ...tirionEnv(env as NodeJS.ProcessEnv),
             GIT_TERMINAL_PROMPT: "0",
             ...gitAuthEnv(repo.cloneUrl, token),
           },
-          timeoutMs: 120_000,
+          timeoutMs: repo.cloneTimeoutMs,
         },
       );
       if (cloned.code !== 0) {
@@ -444,7 +472,7 @@ async function checkRepoTests(
   return {
     name: "repo-tests",
     ok: true,
-    detail: `${config.repos.length} repo(s) passed preflight checkout, install, and tests`,
+    detail: `${config.repos.length} repo(s) passed preflight checkout, install, and tests${created.length === 0 ? "" : `; created base checkout for ${created.join(", ")}`}`,
   };
 }
 
@@ -508,7 +536,10 @@ export function formatPreflightReport(checks: readonly PreflightCheck[]): string
   return lines.join("\n");
 }
 
-/** Runs all preflight checks without modifying repositories, GitHub, SonarQube, or Omega stores. */
+/**
+ * Runs all preflight checks without modifying GitHub, SonarQube, or Omega stores. The only thing it
+ * creates is a missing base checkout under the data dir.
+ */
 export async function runPreflight(args: PreflightArgs, deps: PreflightDeps = {}): Promise<PreflightResult> {
   const env = deps.env ?? process.env;
   const runCmd = deps.runCmd ?? runCommand;
@@ -579,6 +610,7 @@ export async function runPreflight(args: PreflightArgs, deps: PreflightDeps = {}
           runCmd,
           runRepoTests,
           deps.pathExists ?? existsSync,
+          deps.ensureCheckout ?? ensureBaseCheckout,
         );
 
   const omegaCheck = checkOmegaHomeWritable(env, deps.homeDir);

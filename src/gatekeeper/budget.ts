@@ -62,6 +62,8 @@ export interface TirionBudgetOptions {
   /** Where each night's runs are recorded (one JSON line per run), so a restart keeps the count. */
   readonly dir: string;
   readonly now: number;
+  /** The night to count against; defaults to the one `now` is in. */
+  readonly night?: string;
 }
 
 /** Runs already recorded for a night. */
@@ -70,7 +72,7 @@ export function recordedRuns(file: string): number {
 }
 
 function openRunLedger(options: TirionBudgetOptions & { readonly kind: string }): TirionBudget {
-  const night = nightKey(options.now);
+  const night = options.night ?? nightKey(options.now);
   mkdirSync(options.dir, { recursive: true });
   const file = join(options.dir, `${options.kind}-${night}.jsonl`);
   let label = "";

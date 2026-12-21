@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { parse as parseYaml } from "yaml";
+import { compileGlob, type IssuePathFilter } from "../sonar/issue-filter.js";
 
 /** A Tirion provider profile and model (`--build-provider-profile`, `--build-base-model`). */
 export interface ModelChoice {
@@ -54,12 +55,16 @@ export interface RepoConfig {
   readonly preflightTestCommand?: string;
   /** Per-repo install timeout in ms. */
   readonly installTimeoutMs: number;
+  /** Per-repo git clone timeout in ms. */
+  readonly cloneTimeoutMs: number;
   /** Per-repo test timeout in ms. */
   readonly testTimeoutMs: number;
   /** Per-repo SonarQube PR gate timeout in ms. */
   readonly gateTimeoutMs: number;
   /** Maximum concurrent in-flight PRs waiting for their gate on this repo. */
   readonly maxInFlightPrs: number;
+  /** Path globs deciding which SonarQube issues may get a fix job; absent means all. No fix may touch an excluded path. */
+  readonly issues?: IssuePathFilter;
 }
 
 export interface SonarFixConfig {
@@ -87,6 +92,7 @@ export interface NightshiftConfig {
 const MINUTE_MS = 60_000;
 
 export const DEFAULT_INSTALL_TIMEOUT_MS = 10 * MINUTE_MS;
+export const DEFAULT_CLONE_TIMEOUT_MS = 20 * MINUTE_MS;
 export const DEFAULT_TEST_TIMEOUT_MS = 30 * MINUTE_MS;
 export const DEFAULT_GATE_TIMEOUT_MS = 30 * MINUTE_MS;
 export const DEFAULT_MAX_IN_FLIGHT_PRS = 4;
@@ -211,6 +217,32 @@ function parsePackages(value: unknown, where: string): PackageTestConfig[] {
   return packages;
 }
 
+function parseGlobs(value: unknown, where: string): string[] {
+  if (!Array.isArray(value) || value.length === 0) throw new Error(`${where} must be a non-empty list of path globs`);
+  return value.map((entry: unknown) => {
+    if (!nonBlank(entry)) throw new Error(`${where} entries must be non-blank strings`);
+    const glob = entry.trim();
+    try {
+      compileGlob(glob);
+    } catch (error) {
+      throw new Error(`${where}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    return glob;
+  });
+}
+
+/** Unknown keys are refused: a misspelt `exclude` would silently let its files through. */
+function parseIssueFilter(value: unknown, where: string): IssuePathFilter | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!isRecord(value)) throw new Error(`${where} must be a mapping with include and/or exclude`);
+  const unknown = Object.keys(value).find((key) => key !== "include" && key !== "exclude");
+  if (unknown !== undefined) throw new Error(`${where}.${unknown} is not a setting; use include or exclude`);
+  return {
+    ...(value["include"] === undefined ? {} : { include: parseGlobs(value["include"], `${where}.include`) }),
+    ...(value["exclude"] === undefined ? {} : { exclude: parseGlobs(value["exclude"], `${where}.exclude`) }),
+  };
+}
+
 function parseRepo(value: unknown, index: number): RepoConfig {
   const where = `repos[${index}]`;
   if (!isRecord(value)) throw new Error(`${where} must be a mapping`);
@@ -269,6 +301,7 @@ function parseRepo(value: unknown, index: number): RepoConfig {
   const installCommand = optionalString("installCommand", "install_command");
   const preflightTestCommand = optionalString("preflightTestCommand", "preflight_test_command");
   const packages = parsePackages(value["packages"], `${where}.packages`);
+  const issues = parseIssueFilter(value["issues"], `${where}.issues`);
 
   return {
     name: field("name"),
@@ -284,9 +317,11 @@ function parseRepo(value: unknown, index: number): RepoConfig {
     packages,
     ...(preflightTestCommand === undefined ? {} : { preflightTestCommand }),
     installTimeoutMs: minutes(pickValue(value, "installTimeoutMinutes", "install_timeout_minutes"), `${where}.installTimeoutMinutes`, DEFAULT_INSTALL_TIMEOUT_MS),
+    cloneTimeoutMs: minutes(pickValue(value, "cloneTimeoutMinutes", "clone_timeout_minutes"), `${where}.cloneTimeoutMinutes`, DEFAULT_CLONE_TIMEOUT_MS),
     testTimeoutMs: minutes(pickValue(value, "testTimeoutMinutes", "test_timeout_minutes"), `${where}.testTimeoutMinutes`, DEFAULT_TEST_TIMEOUT_MS),
     gateTimeoutMs: minutes(pickValue(value, "gateTimeoutMinutes", "gate_timeout_minutes"), `${where}.gateTimeoutMinutes`, DEFAULT_GATE_TIMEOUT_MS),
     maxInFlightPrs: count(pickValue(value, "maxInFlightPrs", "max_in_flight_prs"), `${where}.maxInFlightPrs`, DEFAULT_MAX_IN_FLIGHT_PRS, 1),
+    ...(issues === undefined ? {} : { issues }),
   };
 }
 

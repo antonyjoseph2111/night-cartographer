@@ -105,7 +105,7 @@ describe("worktrees", () => {
     writeFileSync(join(wt, "packages", "loot-core", "src", "x.ts"), "export const x = 1;\n");
     await git(wt, ["add", "-A"]);
     await git(wt, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "touch loot-core"]);
-    expect(await changedFilesBetween(wt, "origin/main")).toEqual(["packages/loot-core/src/x.ts", "yarn.lock"]);
+    expect(await changedFilesBetween(wt, "main")).toEqual(["packages/loot-core/src/x.ts", "yarn.lock"]);
   });
 });
 

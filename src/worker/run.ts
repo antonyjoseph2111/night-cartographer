@@ -1,18 +1,19 @@
 import { mkdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { FileOmegaDurableTaskJournalStore } from "@future-agi/omega-core";
 import { loadNightshiftConfig, repoNamed, type NightshiftConfig } from "../config/nightshift.js";
 import { openFallbackBudget, openTirionBudget, type TirionBudget } from "../gatekeeper/budget.js";
 import { openInFlightTracker } from "../gatekeeper/in-flight.js";
 import { appendRunLog, type RunLogLine } from "../gatekeeper/run-log.js";
 import {
+  NIGHT_OVER_REASON,
   SONAR_FIX_TYPE,
   SONAR_SWEEP_TYPE,
   gatekeeperAdmission,
+  nextSweepJob,
   runLogPath,
   sonarFixSteps,
   sonarSweepSteps,
-  sweepJob,
   type GatekeeperDeps,
 } from "../gatekeeper/sonar-fix.js";
 import { createGitHubClient, loadGitHubConfig, type GitHubClient, type HttpFetch } from "../github/client.js";
@@ -30,7 +31,8 @@ import type { PostFetch } from "../report/generate.js";
 import { checkTimeZone } from "../report/render.js";
 import type { WorkerArgs } from "./args.js";
 import { runDurably } from "./durable.js";
-import { drainQueue, type JobHandler, type ProcessOutcome } from "./process.js";
+import { closeNight, drainNight, openNight, settleEnd } from "./night.js";
+import { drainQueue, type JobHandler, type ProcessDeps, type ProcessOutcome } from "./process.js";
 
 /** Network and clock boundaries the worker can be given (tests pass fakes). */
 export interface WorkerEnv {
@@ -40,6 +42,8 @@ export interface WorkerEnv {
   readonly tirionRunner?: TirionRunner;
   readonly gatekeeper?: Partial<Pick<GatekeeperDeps, "gatePoll" | "sleep" | "testTimeoutMs">>;
   readonly now?: () => number;
+  /** How an idle worker sleeps. Given together with `now`, the queue runs on that clock too. */
+  readonly sleep?: (ms: number) => Promise<void>;
   readonly discordFetch?: PostFetch;
 }
 
@@ -53,7 +57,7 @@ export function outcomeEvent(outcome: ProcessOutcome, at: string): RunLogLine | 
     case "limited":
       return { kind: "job-outcome", at, jobId: outcome.jobId, outcome: "limited", reason: outcome.reason, until: new Date(outcome.until).toISOString(), why: outcome.why };
     case "held":
-      return outcome.reason.startsWith("in-flight PR cap")
+      return outcome.reason.startsWith("in-flight PR cap") || outcome.reason.startsWith(NIGHT_OVER_REASON)
         ? undefined
         : { kind: "job-outcome", at, jobId: outcome.jobId, outcome: "held", reason: outcome.reason, until: new Date(outcome.until).toISOString() };
     case "waiting":
@@ -74,7 +78,8 @@ function sweepTargets(config: NightshiftConfig, sweep: string): string[] {
 
 /**
  * The worker: open the queue, return leases left by a dead worker at once, submit the demo job, a job
- * file or tonight's sonar sweeps, then drain, all inside one Omega durable run. One worker per data dir.
+ * file or tonight's sonar sweeps, then drain, all inside one Omega durable run. With `runHours` it stays
+ * up until the night's persisted deadline. One worker per data dir.
  */
 export async function runWorker(
   args: WorkerArgs,
@@ -85,7 +90,9 @@ export async function runWorker(
   const env = boundaries.env ?? process.env;
   const now = boundaries.now ?? Date.now;
   const config = loadNightshiftConfig(args.configPath);
-  const queue = openJobQueue({ filePath: queuePath(args.dataDir) });
+  const idleSleep = boundaries.sleep ?? sleep;
+  const queueNow = boundaries.sleep === undefined ? Date.now : now;
+  const queue = openJobQueue({ filePath: queuePath(args.dataDir), now: queueNow });
   const runLog = runLogPath(args.dataDir);
   const at = () => new Date(now()).toISOString();
   const workerId = `worker-${process.pid}`;
@@ -110,15 +117,22 @@ export async function runWorker(
   };
   try {
     const recovered: string[] = [];
-    for (const item of recoverStaleWork(queue, Date.now())) {
+    for (const item of recoverStaleWork(queue, queueNow())) {
       log(`recovered stale job ${item.idempotencyKey}: ${item.state} (attempts ${item.attempts})`);
       recovered.push(item.idempotencyKey);
     }
-    const budget = openTirionBudget({ maxRuns: config.budget.maxTirionRunsPerNight, dir: join(args.dataDir, "budget"), now: now() });
+    const opened = args.runHours === undefined ? undefined : openNight(args.dataDir, args.runHours, now());
+    const window = opened?.window;
+    if (window !== undefined) {
+      log(`night ${window.night} ${opened?.resumed === true ? "continues" : "starts"}; deadline ${new Date(window.deadline).toISOString()}`);
+    }
+    const sameNight = window === undefined ? {} : { night: window.night };
+    const budget = openTirionBudget({ maxRuns: config.budget.maxTirionRunsPerNight, dir: join(args.dataDir, "budget"), now: now(), ...sameNight });
     const fallbackBudget = openFallbackBudget({
       maxRuns: config.budget.maxFallbackRunsPerNight,
       dir: join(args.dataDir, "budget"),
       now: now(),
+      ...sameNight,
     });
     budgetRef = budget;
     fallbackBudgetRef = fallbackBudget;
@@ -127,6 +141,7 @@ export async function runWorker(
       at: at(),
       workerId,
       night: budget.night,
+      ...(window === undefined ? {} : { deadline: new Date(window.deadline).toISOString() }),
       recoveredJobs: recovered,
       budgetUsed: budget.used(),
       budgetMax: budget.max,
@@ -136,21 +151,34 @@ export async function runWorker(
     const submit = (job: Job, label: string) => {
       const { deduped } = submitJob(queue, job);
       log(`${label} ${deduped ? "already submitted (deduped)" : "submitted"}`);
+      return !deduped;
     };
     if (args.demoJobId !== undefined) submit(demoJob(args.demoJobId), `demo job ${args.demoJobId}`);
     if (args.jobFile !== undefined) {
       const job = JSON.parse(readFileSync(args.jobFile, "utf8")) as Job;
       submit(job, `job ${job.step_id} (${job.type})`);
     }
-    if (args.sweep !== undefined) {
-      for (const repo of sweepTargets(config, args.sweep)) submit(sweepJob(repo, budget.night), `sonar sweep of ${repo} for ${budget.night}`);
+    const targets = args.sweep === undefined ? [] : sweepTargets(config, args.sweep);
+    const firstSweeps: string[] = [];
+    // A failed sweep stays failed in the journal, so a restart must sweep under the next id instead.
+    const failedIds = queue.list().filter((item) => item.state === "failed" || item.state === "dead").map((item) => item.idempotencyKey);
+    for (const repo of targets) {
+      const job = nextSweepJob(repo, budget.night, failedIds);
+      if (submit(job, `sonar sweep of ${repo} for ${budget.night}`)) firstSweeps.push(job.step_id);
     }
+    const submitSweeps = (): string[] =>
+      targets.map((repo) => {
+        const job = nextSweepJob(repo, budget.night, queue.list().map((item) => item.idempotencyKey));
+        submit(job, `sonar sweep ${job.step_id}`);
+        return job.step_id;
+      });
     const queuedAtStart = queue.list().filter((item) => item.state === "queued").length;
     log(`queued at start: ${queuedAtStart} job(s) queued (${queue.list().length} total in queue)`);
     const inFlight = openInFlightTracker(join(args.dataDir, "gate", "in-flight.json"));
     const gatekeeper: GatekeeperDeps = {
       config,
-      dataDir: args.dataDir,
+      // git and tirion run in other directories, so every path under it must be absolute
+      dataDir: resolve(args.dataDir),
       sonar: lazy<SonarClient>(() => sonarClientFromEnv(env, { log, ...(boundaries.sonarFetch === undefined ? {} : { fetch: boundaries.sonarFetch }) })),
       github: lazy<GitHubClient>(() =>
         createGitHubClient(
@@ -166,6 +194,8 @@ export async function runWorker(
       fallbackBudget,
       inFlight,
       enqueue: (job) => submitJob(queue, job),
+      attempted: () => new Set(queue.list().map((item) => item.idempotencyKey)),
+      ...(window === undefined ? {} : { nightEnd: { deadline: window.deadline, resumeAt: settleEnd(window) } }),
       log,
       now,
       ...boundaries.gatekeeper,
@@ -180,6 +210,7 @@ export async function runWorker(
           stateDir: join(args.dataDir, "tirion"),
           fallbackBudget,
           log,
+          now: queueNow,
           ...(args.tirionBin === undefined ? {} : { bin: args.tirionBin }),
         }),
       [SONAR_SWEEP_TYPE]: (job) => sonarSweepSteps(job, gatekeeper),
@@ -192,27 +223,36 @@ export async function runWorker(
       log,
       metadata: { night: budget.night },
       work: async () => {
-        const drained = await drainQueue(
-          {
-            queue,
-            journal: new FileOmegaDurableTaskJournalStore(journalPath(args.dataDir)),
-            handlers,
-            workerId,
-            log,
-            now,
-            maxLimitWaitMs: config.limits.maxWaitMs,
-            fallbackBudget,
-            admit: gatekeeperAdmission(budget, inFlight, config, queue),
-            onOutcome: (outcome) => {
-              if (outcome.kind === "failed" && outcome.jobId.startsWith("sonar-fix:")) {
-                inFlight.clear(parseFixJobId(outcome.jobId).repo, outcome.jobId);
-              }
-              const event = outcomeEvent(outcome, at());
-              if (event !== undefined) appendRunLog(runLog, event);
-            },
+        const deps: ProcessDeps = {
+          queue,
+          journal: new FileOmegaDurableTaskJournalStore(journalPath(args.dataDir)),
+          handlers,
+          workerId,
+          log,
+          now,
+          maxLimitWaitMs: config.limits.maxWaitMs,
+          fallbackBudget,
+          admit: gatekeeperAdmission(budget, inFlight, config, queue),
+          onOutcome: (outcome) => {
+            if (outcome.kind === "failed" && outcome.jobId.startsWith("sonar-fix:")) {
+              inFlight.clear(parseFixJobId(outcome.jobId).repo, outcome.jobId);
+            }
+            const event = outcomeEvent(outcome, at());
+            if (event !== undefined) appendRunLog(runLog, event);
           },
-          { exitWhenIdle: args.exitWhenIdle, pollMs: args.pollMs, sleep },
-        );
+        };
+        const drained =
+          window === undefined
+            ? await drainQueue(deps, { exitWhenIdle: args.exitWhenIdle, pollMs: args.pollMs, sleep: idleSleep })
+            : await drainNight(deps, {
+                window,
+                budget,
+                inFlight,
+                firstSweeps,
+                ...(targets.length === 0 ? {} : { submitSweeps }),
+                record: (event) => appendRunLog(runLog, event),
+                sleep: idleSleep,
+              });
         outcomes.push(...drained);
         return drained;
       },
@@ -224,6 +264,8 @@ export async function runWorker(
       const reportArgs = { dataDir: args.dataDir, timeZone: checkTimeZone(env["NIGHTSHIFT_TZ"] ?? "UTC"), configPath: args.configPath, aiOpener: false };
       await runReport(reportArgs, log, { env, now, ...(boundaries.discordFetch === undefined ? {} : { discordFetch: boundaries.discordFetch }) });
     }
+    // Last, so a kill while reporting continues this night and writes the report again.
+    if (window !== undefined) closeNight(args.dataDir, window, now());
     return outcomes;
   } catch (error) {
     end(false, error);

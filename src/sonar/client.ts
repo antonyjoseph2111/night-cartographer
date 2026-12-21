@@ -103,6 +103,16 @@ export function gateOutcome(status: string | undefined): "OK" | "ERROR" | undefi
 export const isPending = (error: unknown): boolean =>
   error instanceof SonarApiError && (error.status === 404 || error.status >= 500);
 
+const METRIC_KEYS_REFUSED = /\bmetrics?\b.*\b(?:can['’]?t|cannot) be requested\b|\bmetric keys?\b.*\bnot found\b/i;
+
+/** The server does not serve the metric keys asked for; other keys may still work. */
+export const isMetricKeysError = (error: unknown): boolean =>
+  error instanceof SonarApiError && (error.status === 404 || (error.status === 400 && METRIC_KEYS_REFUSED.test(error.detail)));
+
+/** Errors that mean the request or token is wrong; a sweep must not hide them behind missing metrics. */
+const isRequestError = (error: unknown): boolean =>
+  error instanceof SonarApiError && [400, 401, 403].includes(error.status) && !isMetricKeysError(error);
+
 export function createSonarClient(options: SonarClientOptions): SonarClient {
   const { http, organization } = options;
   const pageSize = options.pageSize ?? 500;
@@ -137,7 +147,10 @@ export function createSonarClient(options: SonarClientOptions): SonarClient {
     return { base, components: items };
   }
 
-  /** MQR metrics first; a 404 (unknown metric keys) or no MQR values at the project falls back to legacy. */
+  /**
+   * MQR metrics first; refused metric keys or no MQR values at the project falls back to legacy. Metrics
+   * are only context for the issues, so when none can be read the sweep logs it and goes on without them.
+   */
   async function measures(projectKey: string): Promise<SonarMeasures> {
     const attempts: [QualityMetricSet, readonly string[]][] = [
       ["mqr", MQR_METRICS],
@@ -148,11 +161,14 @@ export function createSonarClient(options: SonarClientOptions): SonarClient {
       try {
         last = await componentTree(projectKey, [...qualityMetrics, ...COMMON_METRICS]);
       } catch (error) {
-        if (set === "mqr" && error instanceof SonarApiError && error.status === 404) {
-          log(`sonar ${projectKey}: MQR metrics unavailable (${error.message}); trying legacy metrics`);
+        if (isRequestError(error)) throw error;
+        const message = error instanceof Error ? error.message : String(error);
+        if (set === "mqr" && isMetricKeysError(error)) {
+          log(`sonar ${projectKey}: MQR metrics unavailable (${message}); trying legacy metrics`);
           continue;
         }
-        throw error;
+        log(`sonar ${projectKey}: metrics could not be read (${message}); carrying on with the issues only`);
+        break;
       }
       const project = componentMeasures(last.base, set);
       if (hasAnyMetric(project.values, qualityMetrics)) {
@@ -161,7 +177,7 @@ export function createSonarClient(options: SonarClientOptions): SonarClient {
       if (set === "mqr") log(`sonar ${projectKey}: no MQR measures; trying legacy metrics`);
     }
     const toNone = (c: unknown): ComponentMeasures => componentMeasures(c, "none");
-    return { metricSet: "none", project: toNone(last?.base), files: (last?.components ?? []).map((c) => toNone(c)) };
+    return { metricSet: "none", project: toNone(last?.base ?? { key: projectKey }), files: (last?.components ?? []).map((c) => toNone(c)) };
   }
 
   return {

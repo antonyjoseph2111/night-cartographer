@@ -31,10 +31,8 @@ export function totalOf(body: unknown): number {
 
 // ---- measures ----
 
+/** Never add plain `reliability_issues` and the like: component_tree answers 400 to the whole request. */
 export const MQR_METRICS = [
-  "reliability_issues",
-  "security_issues",
-  "maintainability_issues",
   "software_quality_reliability_issues",
   "software_quality_security_issues",
   "software_quality_maintainability_issues",

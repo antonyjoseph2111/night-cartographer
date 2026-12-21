@@ -25,7 +25,7 @@ export class SonarApiError extends Error {
   constructor(
     readonly status: number,
     readonly path: string,
-    detail: string,
+    readonly detail: string,
   ) {
     super(`sonar ${path} answered ${status}${detail ? `: ${detail}` : ""}`);
     this.name = "SonarApiError";
