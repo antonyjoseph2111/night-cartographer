@@ -24,6 +24,7 @@ export interface MorningReportFixJobJson {
   readonly prUrl: string | null;
   readonly rounds: number | null;
   readonly result: string | null;
+  readonly rejection: readonly string[] | null;
   readonly gates: readonly MorningReportGateJson[];
   readonly error: string | null;
   readonly waiting: {
@@ -158,6 +159,7 @@ function serializeFixJob(job: FixJob): MorningReportFixJobJson {
     prUrl: strOrNull(job.prUrl),
     rounds: numOrNull(job.rounds),
     result: strOrNull(job.result),
+    rejection: job.rejection === undefined ? null : [...job.rejection],
     gates: job.gates.map(serializeGate),
     error: strOrNull(job.error),
     waiting:

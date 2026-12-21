@@ -55,13 +55,15 @@ export interface RepoConfig {
   readonly preflightTestCommand?: string;
   /** Per-repo install timeout in ms. */
   readonly installTimeoutMs: number;
+  /** Per-repo git clone timeout in ms. */
+  readonly cloneTimeoutMs: number;
   /** Per-repo test timeout in ms. */
   readonly testTimeoutMs: number;
   /** Per-repo SonarQube PR gate timeout in ms. */
   readonly gateTimeoutMs: number;
   /** Maximum concurrent in-flight PRs waiting for their gate on this repo. */
   readonly maxInFlightPrs: number;
-  /** Path globs deciding which SonarQube issues may get a fix job; absent means all. */
+  /** Path globs deciding which SonarQube issues may get a fix job; absent means all. No fix may touch an excluded path. */
   readonly issues?: IssuePathFilter;
 }
 
@@ -90,6 +92,7 @@ export interface NightshiftConfig {
 const MINUTE_MS = 60_000;
 
 export const DEFAULT_INSTALL_TIMEOUT_MS = 10 * MINUTE_MS;
+export const DEFAULT_CLONE_TIMEOUT_MS = 20 * MINUTE_MS;
 export const DEFAULT_TEST_TIMEOUT_MS = 30 * MINUTE_MS;
 export const DEFAULT_GATE_TIMEOUT_MS = 30 * MINUTE_MS;
 export const DEFAULT_MAX_IN_FLIGHT_PRS = 4;
@@ -314,6 +317,7 @@ function parseRepo(value: unknown, index: number): RepoConfig {
     packages,
     ...(preflightTestCommand === undefined ? {} : { preflightTestCommand }),
     installTimeoutMs: minutes(pickValue(value, "installTimeoutMinutes", "install_timeout_minutes"), `${where}.installTimeoutMinutes`, DEFAULT_INSTALL_TIMEOUT_MS),
+    cloneTimeoutMs: minutes(pickValue(value, "cloneTimeoutMinutes", "clone_timeout_minutes"), `${where}.cloneTimeoutMinutes`, DEFAULT_CLONE_TIMEOUT_MS),
     testTimeoutMs: minutes(pickValue(value, "testTimeoutMinutes", "test_timeout_minutes"), `${where}.testTimeoutMinutes`, DEFAULT_TEST_TIMEOUT_MS),
     gateTimeoutMs: minutes(pickValue(value, "gateTimeoutMinutes", "gate_timeout_minutes"), `${where}.gateTimeoutMinutes`, DEFAULT_GATE_TIMEOUT_MS),
     maxInFlightPrs: count(pickValue(value, "maxInFlightPrs", "max_in_flight_prs"), `${where}.maxInFlightPrs`, DEFAULT_MAX_IN_FLIGHT_PRS, 1),

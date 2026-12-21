@@ -84,7 +84,7 @@ function mood(facts: NightFacts): string {
   const tried = facts.fixJobs.filter((j) => j.tried).length;
   const fixed = facts.fixJobs.filter((j) => j.result === "passed").length;
   const failures = facts.fixJobs.filter(
-    (j) => j.error !== undefined || j.result === "tests failing" || j.result === "rejected by gate",
+    (j) => j.error !== undefined || j.result === "tests failing" || j.result === "change rejected" || j.result === "rejected by gate",
   ).length;
   if (facts.lines === 0) return "Quiet one.";
   if (tried === 0) return "A quiet night.";
@@ -196,6 +196,10 @@ function wrongItems(facts: NightFacts, tz: string): string[] {
       const failing = job.gates.at(-1)?.failing ?? [];
       const why = failing.length === 0 ? "" : ` (${failing.join("; ")})`;
       items.push(`${name}: SonarQube still rejected it${rounds}${why}. I closed ${prRef(job)} and kept the branch.`);
+    } else if (job.result === "change rejected") {
+      const why = list(job.rejection ?? ["no reason recorded"], 3, (n) => `and ${n} more`).join("; ");
+      const pr = job.prNumber === undefined ? "I pushed nothing and opened no PR" : `I never pushed that change, closed ${prRef(job)} and kept the branch`;
+      items.push(`${name}: I found no fix that keeps to the rules${rounds}: ${why}. ${pr}.`);
     } else if (job.result === "tests failing") {
       items.push(`${name}: the tests still failed${rounds}, so I never opened a PR.`);
     } else if (job.result === "gate timeout" || job.result === "gate never answered") {
@@ -225,7 +229,7 @@ function needsYou(facts: NightFacts): string[] {
   const items: string[] = [];
   const green = facts.fixJobs.filter((j) => j.result === "passed" && j.prNumber !== undefined);
   const unchecked = facts.fixJobs.filter((j) => (j.result === "gate timeout" || j.result === "gate never answered") && j.prNumber !== undefined);
-  const closed = facts.fixJobs.filter((j) => j.result === "rejected by gate" && j.prNumber !== undefined);
+  const closed = facts.fixJobs.filter((j) => (j.result === "rejected by gate" || j.result === "change rejected") && j.prNumber !== undefined);
   const notFinished = facts.fixJobs.filter((j) => j.notFinished !== undefined).length;
   const waiting = facts.fixJobs.filter((j) => j.waiting !== undefined && j.notFinished === undefined);
   const failed = facts.fixJobs.filter((j) => j.error !== undefined).length + facts.otherJobs.filter((j) => j.outcome === "failed").length;

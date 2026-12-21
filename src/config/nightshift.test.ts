@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { filterIssues } from "../sonar/issue-filter.js";
 import { tempDir } from "../test-helpers.js";
 import {
+  DEFAULT_CLONE_TIMEOUT_MS,
   DEFAULT_CONFIG,
   DEFAULT_GATE_TIMEOUT_MS,
   DEFAULT_INSTALL_TIMEOUT_MS,
@@ -29,6 +30,7 @@ describe("repos, sonar_fix and budget", () => {
     repo: "shop",
     base: "main",
     packages: [],
+    cloneTimeoutMs: DEFAULT_CLONE_TIMEOUT_MS,
     installTimeoutMs: DEFAULT_INSTALL_TIMEOUT_MS,
     testTimeoutMs: DEFAULT_TEST_TIMEOUT_MS,
     gateTimeoutMs: DEFAULT_GATE_TIMEOUT_MS,
@@ -60,6 +62,7 @@ describe("repos, sonar_fix and budget", () => {
     expect(bad([{ ...repo, base: "master" }])).toThrow('repos[0].base "master" does not match defaultBranch "main"');
     expect(bad([{ ...repo, cloneUrl: "https://github.com/upstream/shop.git" }])).toThrow('targets "upstream/shop", expected fork "acme/shop"');
     expect(bad([{ ...repo, maxInFlightPrs: 0 }])).toThrow("repos[0].maxInFlightPrs must be an integer >= 1");
+    expect(bad([{ ...repo, cloneTimeoutMinutes: 0 }])).toThrow("repos[0].cloneTimeoutMinutes must be a positive number of minutes");
     expect(bad([{ ...repo, gateTimeoutMinutes: -1 }])).toThrow("repos[0].gateTimeoutMinutes must be a positive number of minutes");
     expect(bad([{ ...repo, packages: { "": { commands: ["x"] } } }])).toThrow("package prefix must be non-blank");
     expect(bad([{ ...repo, packages: { "packages/a": { commands: [] } } }])).toThrow("commands must not be empty");
@@ -93,6 +96,7 @@ describe("repos, sonar_fix and budget", () => {
           preflightTestCommand: "yarn workspace @actual-app/sync-server test",
           testCommand: "yarn test",
           installTimeoutMinutes: 12,
+          cloneTimeoutMinutes: 40,
           testTimeoutMinutes: 20,
           gateTimeoutMinutes: 35,
           maxInFlightPrs: 6,
@@ -120,6 +124,7 @@ describe("repos, sonar_fix and budget", () => {
       installCommand: "corepack yarn install --immutable",
       preflightTestCommand: "yarn workspace @actual-app/sync-server test",
       installTimeoutMs: 12 * 60_000,
+      cloneTimeoutMs: 40 * 60_000,
       testTimeoutMs: 20 * 60_000,
       gateTimeoutMs: 35 * 60_000,
       maxInFlightPrs: 6,

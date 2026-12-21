@@ -1,4 +1,5 @@
 import type { GateCondition, SonarIssue } from "../sonar/types.js";
+import { guardRules } from "./change-guard.js";
 
 const RULES = [
   "Fix the root cause in the code. Do not suppress or hide the issue: no `NOSONAR`, no linter-disable",
@@ -10,8 +11,8 @@ const RULES = [
 const location = (issue: Pick<SonarIssue, "path" | "component" | "line">): string =>
   `${issue.path ?? issue.component}${issue.line === undefined ? "" : `:${issue.line}`}`;
 
-/** The first-round task for one SonarQube issue. */
-export function fixPrompt(issue: SonarIssue, testCommand: string): string {
+/** The first-round task for one SonarQube issue. `exclude` holds the repo's protected path globs. */
+export function fixPrompt(issue: SonarIssue, testCommand: string, exclude: readonly string[] = []): string {
   return [
     "Fix this SonarQube issue in this repository.",
     "",
@@ -22,6 +23,8 @@ export function fixPrompt(issue: SonarIssue, testCommand: string): string {
     "",
     RULES,
     "",
+    guardRules(exclude),
+    "",
     `Keep the tests passing: \`${testCommand}\` must succeed when you are done. Add or update a test when`,
     "the fix changes behaviour. Do not commit or push; that is done for you.",
   ].join("\n");
@@ -31,6 +34,8 @@ export function fixPrompt(issue: SonarIssue, testCommand: string): string {
 export type RepairFeedback =
   | { readonly kind: "tests"; readonly testCommand: string; readonly exitCode: number; readonly outputTail: string }
   | { readonly kind: "no_change" }
+  /** Refused by the change guard before any push; `base` is the commit the diff was taken against. */
+  | { readonly kind: "rejected"; readonly reasons: readonly string[]; readonly base: string }
   | {
       readonly kind: "gate";
       readonly conditions: readonly GateCondition[];
@@ -49,6 +54,15 @@ function describeFeedback(feedback: RepairFeedback): string[] {
       ];
     case "no_change":
       return ["Your last attempt changed no files. The issue is still there; make the fix."];
+    case "rejected":
+      return [
+        "Your change was rejected and not pushed, because its full diff against the base branch breaks the rules:",
+        "",
+        ...feedback.reasons.map((reason) => `- ${reason}`),
+        "",
+        `Undo exactly these parts and keep the fix. \`git checkout ${feedback.base} -- <path>\` restores a file as it was;`,
+        "delete a file you added. If the issue cannot be fixed within the rules, leave the code unchanged and say so.",
+      ];
     case "gate": {
       const failing = feedback.conditions.filter((c) => c.status === "ERROR");
       return [
@@ -65,13 +79,15 @@ function describeFeedback(feedback: RepairFeedback): string[] {
 }
 
 /** A repair round's task, sent into the same Tirion session. */
-export function repairPrompt(feedback: RepairFeedback, testCommand: string): string {
+export function repairPrompt(feedback: RepairFeedback, testCommand: string, exclude: readonly string[] = []): string {
   return [
     ...describeFeedback(feedback),
     "",
     "Repair your change so the tests pass and the quality gate passes.",
     "",
     RULES,
+    "",
+    guardRules(exclude),
     "",
     `\`${testCommand}\` must succeed when you are done. Do not commit or push; that is done for you.`,
   ].join("\n");

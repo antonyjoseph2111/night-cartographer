@@ -401,7 +401,7 @@ async function checkRepoTests(
         const missing = !pathExists(join(baseCheckout, ".git"));
         if (missing) {
           const install = repo.installCommand === undefined ? undefined : { command: repo.installCommand, timeoutMs: repo.installTimeoutMs };
-          await ensureCheckout(baseCheckout, repo.defaultBranch, { remoteUrl: repo.cloneUrl, token }, install);
+          await ensureCheckout(baseCheckout, repo.defaultBranch, { remoteUrl: repo.cloneUrl, token, cloneTimeoutMs: repo.cloneTimeoutMs }, install);
           created.push(repo.name);
         }
         const branchRes = await runCmd(gitBinPath, ["-C", baseCheckout, "rev-parse", "--abbrev-ref", "HEAD"], {
@@ -442,14 +442,14 @@ async function checkRepoTests(
     try {
       const cloned = await runCmd(
         gitBinPath,
-        ["clone", "--quiet", "--branch", repo.defaultBranch, "--single-branch", "--depth", "1", repo.cloneUrl, cloneDir],
+        ["clone", "--quiet", "--branch", repo.defaultBranch, "--single-branch", "--no-tags", "--depth", "1", repo.cloneUrl, cloneDir],
         {
           env: {
             ...tirionEnv(env as NodeJS.ProcessEnv),
             GIT_TERMINAL_PROMPT: "0",
             ...gitAuthEnv(repo.cloneUrl, token),
           },
-          timeoutMs: 120_000,
+          timeoutMs: repo.cloneTimeoutMs,
         },
       );
       if (cloned.code !== 0) {

@@ -26,6 +26,7 @@ import { tirionStep } from "../tirion/step.js";
 import type { JobContext } from "../worker/process.js";
 import { GATE_WAIT_REASON_PREFIX } from "../worker/process.js";
 import { nextNightStart, type TirionBudget } from "./budget.js";
+import { changeViolations } from "./change-guard.js";
 import {
   changedFilesBetween,
   commitAll,
@@ -34,9 +35,12 @@ import {
   ensureWorktree,
   ensureWorktreeInstalled,
   headSha,
+  mergeBase,
   pushBranch,
+  readChanges,
   resetTo,
   runTestCommands,
+  squashOnto,
   type GitContext,
 } from "./git.js";
 import { openInFlightTracker, type InFlightPrTracker } from "./in-flight.js";
@@ -125,10 +129,14 @@ export type RoundVerdict =
   | { readonly kind: "timeout" }
   | { readonly kind: "failed"; readonly feedback: RepairFeedback };
 
+const strings = (value: JsonValue | undefined): string[] => (Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : []);
+
 /** How round `round` ended, from the journaled results of its fix, test and gate steps. */
 export function roundVerdict(prior: Prior, round: number, testCommand: string): RoundVerdict {
   if (skipped(prior[`fix-${round}`])) return { kind: "skipped" };
   const test = obj(prior[`test-${round}`]);
+  const reasons = strings(test["rejected"]);
+  if (reasons.length > 0) return { kind: "failed", feedback: { kind: "rejected", reasons, base: typeof test["base"] === "string" ? test["base"] : "" } };
   if (test["no_change"] === true) return { kind: "failed", feedback: { kind: "no_change" } };
   if (test["passed"] !== true) {
     const exitCode = typeof test["exit_code"] === "number" ? test["exit_code"] : -1;
@@ -149,6 +157,20 @@ export function roundVerdict(prior: Prior, round: number, testCommand: string): 
     line: typeof i["line"] === "number" ? i["line"] : undefined,
   }));
   return { kind: "failed", feedback: { kind: "gate", conditions, newIssues } };
+}
+
+/**
+ * Why the job ends without an allowed fix: the last round was rejected, or it changed nothing (or undid
+ * everything) after a rejection. Empty when the last round failed for another reason.
+ */
+export function finalRejection(prior: Prior, last: number, testCommand: string): readonly string[] {
+  for (let round = last; round >= 0; round--) {
+    const verdict = roundVerdict(prior, round, testCommand);
+    if (verdict.kind !== "failed") return [];
+    if (verdict.feedback.kind === "rejected") return verdict.feedback.reasons;
+    if (verdict.feedback.kind !== "no_change") return [];
+  }
+  return [];
 }
 
 /** The last round that ran (its fix step was not skipped). */
@@ -175,19 +197,26 @@ function prBody(issue: SonarIssue): string {
   ].join("\n");
 }
 
+/** Why the last round of a job with an open PR failed, as comment lines. */
+function closingReason(verdict: RoundVerdict): string[] {
+  const feedback = verdict.kind === "failed" ? verdict.feedback : undefined;
+  if (feedback?.kind === "rejected") {
+    return ["the last repair was rejected before it was pushed, after the quality gate had failed:", "", ...feedback.reasons.map((reason) => `- ${reason}`)];
+  }
+  if (feedback?.kind !== "gate") return ["the last repair round did not pass the tests, after the quality gate had failed."];
+  return [
+    "the SonarQube quality gate still fails.",
+    "",
+    "Failing conditions:",
+    ...feedback.conditions.filter((c) => c.status === "ERROR").map((c) => `- \`${c.metricKey}\`: ${c.actualValue ?? "?"} (${c.comparator ?? "?"} ${c.errorThreshold ?? "?"})`),
+    ...(feedback.newIssues.length === 0
+      ? []
+      : ["", "New issues:", ...feedback.newIssues.map((i) => `- \`${i.rule}\` at \`${i.path ?? i.component}${i.line === undefined ? "" : `:${i.line}`}\`: ${i.message}`)]),
+  ];
+}
+
 function closingComment(rounds: number, verdict: RoundVerdict): string {
-  const why =
-    verdict.kind === "failed" && verdict.feedback.kind === "gate"
-      ? [
-          "the SonarQube quality gate still fails.",
-          "",
-          "Failing conditions:",
-          ...verdict.feedback.conditions.filter((c) => c.status === "ERROR").map((c) => `- \`${c.metricKey}\`: ${c.actualValue ?? "?"} (${c.comparator ?? "?"} ${c.errorThreshold ?? "?"})`),
-          ...(verdict.feedback.newIssues.length === 0
-            ? []
-            : ["", "New issues:", ...verdict.feedback.newIssues.map((i) => `- \`${i.rule}\` at \`${i.path ?? i.component}${i.line === undefined ? "" : `:${i.line}`}\`: ${i.message}`)]),
-        ]
-      : ["the last repair round did not pass the tests, after the quality gate had failed."];
+  const why = closingReason(verdict);
   return [
     REJECTED_MARKER,
     `Closing: rejected by the quality gate. After ${rounds} repair round${rounds === 1 ? "" : "s"}, ${why[0]}`,
@@ -213,7 +242,14 @@ export function sonarFixSteps(job: Job, context: JobContext, deps: GatekeeperDep
   const inFlight = deps.inFlight ?? openInFlightTracker(join(gateDir, "in-flight.json"));
   const branch = branchFor(issue.key);
   const rounds = config.sonarFix.maxRepairRounds;
-  const gitContext = (): GitContext => ({ remoteUrl: repo.cloneUrl, token: deps.githubToken() });
+  const gitContext = (): GitContext => ({ remoteUrl: repo.cloneUrl, token: deps.githubToken(), cloneTimeoutMs: repo.cloneTimeoutMs });
+  const protectedPaths = repo.issues?.exclude ?? [];
+  /** Checks the whole committed change against the base branch; `rejected` says why it must not be pushed. */
+  const checkChange = async (): Promise<{ base: string; rejected: string[]; empty: boolean }> => {
+    const base = await mergeBase(worktree, repo.defaultBranch, gitContext());
+    const changes = await readChanges(worktree, base);
+    return { base, rejected: changeViolations(changes, protectedPaths), empty: changes.length === 0 };
+  };
   const installSpec =
     repo.installCommand === undefined ? undefined : { command: repo.installCommand, timeoutMs: repo.installTimeoutMs };
   const promptTestCommand = testPromptCommandForIssue(repo, issue.path);
@@ -293,7 +329,7 @@ export function sonarFixSteps(job: Job, context: JobContext, deps: GatekeeperDep
       if (fallback) log(`job ${job.step_id} ${stepId}: limited too long, running on fallback model ${describeModel(choice)}`);
       const previous = round === 0 ? undefined : roundVerdict(priorResults, round - 1, promptTestCommand);
       const prompt =
-        previous?.kind === "failed" ? repairPrompt(previous.feedback, promptTestCommand) : fixPrompt(issue, promptTestCommand);
+        previous?.kind === "failed" ? repairPrompt(previous.feedback, promptTestCommand, protectedPaths) : fixPrompt(issue, promptTestCommand, protectedPaths);
       const promptFile = join(dataDir, "prompts", `${id}-${stepId}.md`);
       mkdirSync(join(dataDir, "prompts"), { recursive: true });
       writeFileSync(promptFile, `${prompt}\n`);
@@ -316,7 +352,14 @@ export function sonarFixSteps(job: Job, context: JobContext, deps: GatekeeperDep
         ...(deps.sleep === undefined ? {} : { sleep: deps.sleep }),
       });
       const result = obj(await tirion.run({ stepId, idempotencyKey, priorResults }));
-      const committed = await commitAll(worktree, `Fix ${issue.rule} at ${issue.path ?? issue.component} (${issue.key})`);
+      const message = `Fix ${issue.rule} at ${issue.path ?? issue.component} (${issue.key})`;
+      const committed = await commitAll(worktree, message);
+      const changed = committed || (await headSha(worktree)) !== base;
+      if (changed && previous?.kind === "failed" && previous.feedback.kind === "rejected") {
+        // Back to what is on the remote (or where the branch started), so no rejected commit is pushed as history.
+        const start = latest(undefined, priorResults, "pushed_sha") ?? obj(priorResults["worktree"])["base"];
+        if (typeof start === "string") await squashOnto(worktree, start, message);
+      }
       const sha = await headSha(worktree);
       // The base file stays: if this result is lost to a crash, compensation still resets to it. The
       // budget marker goes: a re-run then runs Tirion again, and that real run is counted.
@@ -327,7 +370,7 @@ export function sonarFixSteps(job: Job, context: JobContext, deps: GatekeeperDep
         round,
         model: describeModel(choice),
         fallback,
-        changed: committed || sha !== base,
+        changed,
         sha,
         ...(omegaSession === undefined ? {} : { omega_session_id: omegaSession }),
       };
@@ -345,9 +388,15 @@ export function sonarFixSteps(job: Job, context: JobContext, deps: GatekeeperDep
     run: async ({ priorResults = {} }) => {
       const fix = priorResults[`fix-${round}`];
       if (skipped(fix)) return SKIPPED(round);
-      if (obj(fix)["changed"] !== true) return { round, passed: false, no_change: true };
+      // Before the no-change check: a round that leaves an earlier violation in place is still rejected for it.
+      const { base, rejected, empty } = await checkChange();
+      if (rejected.length > 0) {
+        log(`job ${job.step_id}: round ${round} rejected before any push: ${rejected.join("; ")}`);
+        return { round, passed: false, rejected, base };
+      }
+      if (empty || obj(fix)["changed"] !== true) return { round, passed: false, no_change: true };
       await ensureWorktreeInstalled(clonePath, worktree, installSpec);
-      const changedFiles = repo.packages.length > 0 ? await changedFilesBetween(worktree, `origin/${repo.defaultBranch}`) : [];
+      const changedFiles = repo.packages.length > 0 ? await changedFilesBetween(worktree, repo.defaultBranch, gitContext()) : [];
       const selected = selectPackageTests(repo, changedFiles);
       const commands = selected.commands.map((c) => ({
         command: c.command,
@@ -374,6 +423,9 @@ export function sonarFixSteps(job: Job, context: JobContext, deps: GatekeeperDep
       if (targetRepo !== repo.fork) {
         throw new Error(`fork safety: repo ${repo.name} fork "${repo.fork}" does not match "${targetRepo}"`);
       }
+      // The tests ran since the check, and an older version may have journaled them without one.
+      const { rejected } = await checkChange();
+      if (rejected.length > 0) throw new Error(`change rejected, nothing pushed: ${rejected.join("; ")}`);
       const pushedAt = now();
       await pushBranch(worktree, branch, gitContext());
       const sha = await headSha(worktree);
@@ -390,7 +442,7 @@ export function sonarFixSteps(job: Job, context: JobContext, deps: GatekeeperDep
         }));
       inFlight.mark(repo.name, job.step_id);
       if (existing === undefined) log(`job ${job.step_id}: opened PR #${pr.number} ${pr.url}`);
-      return { round, pr_number: pr.number, pr_url: pr.url, sha, pushed_at: pushedAt, reused: existing !== undefined };
+      return { round, pr_number: pr.number, pr_url: pr.url, sha, pushed_sha: sha, pushed_at: pushedAt, reused: existing !== undefined };
     },
     compensate: () => undefined,
   });
@@ -494,6 +546,11 @@ export function sonarFixSteps(job: Job, context: JobContext, deps: GatekeeperDep
           log(`job ${job.step_id}: gate never answered in time; PR #${String(prNumber)} stays open`);
           return { ...base, result: "gate timeout" };
         }
+        const reasons = finalRejection(priorResults, last, promptTestCommand);
+        if (typeof prNumber !== "number" && reasons.length > 0) {
+          log(`job ${job.step_id}: no allowed fix after ${last} repair round(s); nothing was pushed and no PR was opened`);
+          return { ...base, result: "change rejected", rejected: [...reasons] };
+        }
         if (typeof prNumber !== "number") {
           log(`job ${job.step_id}: tests still fail after ${last} repair round(s); no PR was opened`);
           return { ...base, result: "tests failing" };
@@ -502,6 +559,10 @@ export function sonarFixSteps(job: Job, context: JobContext, deps: GatekeeperDep
         const comments = await github.listComments(repo.fork, prNumber);
         if (!comments.some((body) => body.includes(REJECTED_MARKER))) await github.addComment(repo.fork, prNumber, closingComment(last, verdict));
         await github.closePullRequest(repo.fork, prNumber);
+        if (reasons.length > 0) {
+          log(`job ${job.step_id}: no allowed fix after ${last} repair round(s); closed PR #${prNumber} (branch kept)`);
+          return { ...base, result: "change rejected", rejected: [...reasons] };
+        }
         log(`job ${job.step_id}: rejected by gate after ${last} repair round(s); closed PR #${prNumber} (branch kept)`);
         return { ...base, result: "rejected by gate" };
       } finally {

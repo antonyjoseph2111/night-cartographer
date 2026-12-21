@@ -24,8 +24,10 @@ export interface FixJob {
   readonly prNumber: number | undefined;
   readonly prUrl: string | undefined;
   readonly rounds: number | undefined;
-  /** The `done` step's result: `passed`, `rejected by gate`, `tests failing` or `gate timeout`. */
+  /** The `done` step's result: `passed`, `rejected by gate`, `change rejected`, `tests failing` or `gate timeout`. */
   readonly result: string | undefined;
+  /** Why the last change was refused before any push, when the result is `change rejected`. */
+  readonly rejection?: readonly string[];
   readonly gates: readonly GateRound[];
   /** The worker's error when the job failed outright. */
   readonly error: string | undefined;
@@ -181,6 +183,8 @@ function fixJobFacts(jobId: string, lines: readonly RunLogLine[], notFinished: F
           reason: lastOutcome.reason ?? "",
         }
       : undefined;
+  const rejected = obj(done?.data)["rejected"];
+  const rejection = Array.isArray(rejected) ? rejected.filter((r): r is string => typeof r === "string") : [];
   const prNumber = steps.map((s) => s.prNumber).filter((n): n is number => n !== null).at(-1);
   return {
     jobId,
@@ -194,6 +198,7 @@ function fixJobFacts(jobId: string, lines: readonly RunLogLine[], notFinished: F
     prUrl: text(data("pr_url")),
     rounds: count(obj(done?.data)["rounds"]),
     result: done?.outcome,
+    ...(rejection.length === 0 ? {} : { rejection }),
     gates,
     error: lastOutcome?.outcome === "failed" ? lastOutcome.reason : undefined,
     waiting,

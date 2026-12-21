@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { fixture } from "../../test/fixtures/sonar/fake-fetch.js";
 import {
+  DEFAULT_CLONE_TIMEOUT_MS,
   DEFAULT_GATE_TIMEOUT_MS,
   DEFAULT_INSTALL_TIMEOUT_MS,
   DEFAULT_MAX_IN_FLIGHT_PRS,
@@ -43,7 +44,7 @@ const SAMPLE_CONFIG: NightshiftConfig = {
       defaultBranch: "main",
       cloneUrl: "https://github.com/acme/shop.git",
       packages: [],
-      installTimeoutMs: DEFAULT_INSTALL_TIMEOUT_MS,
+      cloneTimeoutMs: DEFAULT_CLONE_TIMEOUT_MS, installTimeoutMs: DEFAULT_INSTALL_TIMEOUT_MS,
       testTimeoutMs: DEFAULT_TEST_TIMEOUT_MS,
       gateTimeoutMs: DEFAULT_GATE_TIMEOUT_MS,
       maxInFlightPrs: DEFAULT_MAX_IN_FLIGHT_PRS,
@@ -423,7 +424,7 @@ describe("runPreflight", () => {
               commands: ["corepack yarn workspace @actual-app/sync-server test"],
             },
           ],
-          installTimeoutMs: DEFAULT_INSTALL_TIMEOUT_MS,
+          cloneTimeoutMs: DEFAULT_CLONE_TIMEOUT_MS, installTimeoutMs: DEFAULT_INSTALL_TIMEOUT_MS,
           testTimeoutMs: DEFAULT_TEST_TIMEOUT_MS,
           gateTimeoutMs: DEFAULT_GATE_TIMEOUT_MS,
           maxInFlightPrs: DEFAULT_MAX_IN_FLIGHT_PRS,
@@ -487,7 +488,7 @@ describe("runPreflight", () => {
       [
         baseCheckout,
         "master",
-        { remoteUrl: "https://github.com/antonyjoseph2111/actual.git", token: "secret-gh-token" },
+        { remoteUrl: "https://github.com/antonyjoseph2111/actual.git", token: "secret-gh-token", cloneTimeoutMs: DEFAULT_CLONE_TIMEOUT_MS },
         { command: "corepack yarn install --immutable", timeoutMs: DEFAULT_INSTALL_TIMEOUT_MS },
       ],
     ]);

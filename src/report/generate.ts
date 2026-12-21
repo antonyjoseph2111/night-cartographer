@@ -73,7 +73,7 @@ export function openerFacts(facts: NightFacts): Record<string, number | string> 
     fixed_with_green_gate: tried.filter((j) => j.result === "passed").length,
     rejected_by_gate: tried.filter((j) => j.result === "rejected by gate").length,
     repaired_after_gate_rejection: tried.filter((j) => j.result === "passed" && j.gates.some((g) => g.status === "ERROR")).length,
-    failed: tried.filter((j) => j.error !== undefined || j.result === "tests failing").length,
+    failed: tried.filter((j) => j.error !== undefined || j.result === "tests failing" || j.result === "change rejected").length,
     ...(gateNeverAnswered > 0 ? { gate_never_answered: gateNeverAnswered } : {}),
     restarts: facts.restarts.length,
     usage_limit_waits: facts.limits.length,

@@ -58,7 +58,8 @@ Both files are generated deterministically from the same `NightFacts` parsed out
 - `prNumber`: `number | null`
 - `prUrl`: `string | null`
 - `rounds`: `number | null`
-- `result`: `string | null` (`"passed"`, `"rejected by gate"`, `"tests failing"`, `"gate timeout"`, or `null`)
+- `result`: `string | null` (`"passed"`, `"rejected by gate"`, `"change rejected"`, `"tests failing"`, `"gate timeout"`, or `null`)
+- `rejection`: `string[] | null`, why the last change was refused before any push (protected path, new suppression, deleted or skipped test) when `result` is `"change rejected"`
 - `gates`: `{ at: number, atIso: string, round: number, status: string, failing: string[], newIssues: number }[]`
 - `error`: `string | null`
 - `waiting`: `{ kind: "limited" | "held", until: number | null, untilIso: string | null, reason: string } | null`
