@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { parse as parseYaml } from "yaml";
 import { compileGlob, type IssuePathFilter } from "../sonar/issue-filter.js";
+import { trimTrailingSlashes } from "../sonar/strings.js";
 
 /** A Tirion provider profile and model (`--build-provider-profile`, `--build-base-model`). */
 export interface ModelChoice {
@@ -180,7 +181,7 @@ const pickValue = (obj: Record<string, unknown>, ...keys: readonly string[]): un
 
 /** Strips leading `./` and trailing `/` for consistent prefix matching. */
 export function normalizePathPrefix(prefix: string): string {
-  return prefix.trim().replace(/^\.\//, "").replace(/\/+$/, "");
+  return trimTrailingSlashes(prefix.trim().replace(/^\.\//, ""));
 }
 
 function githubUrlRepo(url: string): string | undefined {

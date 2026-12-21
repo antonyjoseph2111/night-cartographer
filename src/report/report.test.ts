@@ -616,7 +616,7 @@ describe("claims, contradictions and onboarding in morning report", () => {
     const r = await generateReport({ dataDir, timeZone: "UTC", now: NOW });
     expect(r.main).toContain("Checked 3 claims (1 verified, 2 unverified).");
     expect(section(r.main, "## For you to decide")).toEqual([
-      '- **cart.total · unit**: `README.md:2` says dollars ("amounts are dollars"), but `src/cart.ts:5` says cents ("return cents;"). I open no PR for this.',
+      '- `README.md:2` says cart.total unit is dollars ("amounts are dollars"), but `src/cart.ts:5` says cents ("return cents;"). I open no PR for this.',
     ]);
     expect(section(r.main, "## What I got wrong")).toEqual([
       "- I had verified a.unit · unit = cents (`src/a.ts:1`); disproved at src/a.ts:1.",

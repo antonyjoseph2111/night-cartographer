@@ -12,9 +12,10 @@ import { trimTrailingSlashes } from "../sonar/strings.js";
 import type { TirionRunner } from "../tirion/runner.js";
 import { TirionLimited, tirionStep } from "../tirion/step.js";
 import { isFixJob, selectNight } from "../report/facts.js";
-import { PLAIN_PROPERTIES, checkPlain, citationProblem, judge, parseClaims, parseVerdicts, type CheckedClaim, type Claim, type Verdict } from "./claims.js";
-import { mapperPrompt, verifierPrompt } from "./prompts.js";
-import { claimRecords, knownKeys } from "./facts.js";
+import { PLAIN_PROPERTIES, checkPlain, citationProblem, isConflict, judge, parseClaims, parseConflicts, parseVerdicts, type CheckedClaim, type Claim, type ConflictAnswer, type Verdict } from "./claims.js";
+import { conflictPairs } from "./crosscheck.js";
+import { conflictPrompt, mapperPrompt, verifierPrompt } from "./prompts.js";
+import { claimRecords, knownKeys, otherClaims } from "./facts.js";
 
 export const MAP_JOB_TYPE = "map";
 /** How many fix jobs earn one map job, so fixes stay the priority. */
@@ -112,8 +113,8 @@ function askFailure(error: unknown, run: { stepId: string; agent: string; model:
 const obj = (value: JsonValue | undefined): JsonObject => (typeof value === "object" && value !== null && !Array.isArray(value) ? value : {});
 
 /**
- * The saga of a map job: a read-only checkout, the Mapper, then the checks and the Verifier. Only the
- * configured models are ever used: on a usage limit the job waits, it never takes the paid fallback.
+ * The saga of a map job: a read-only checkout, the Mapper, then the checks and the Verifier, then one
+ * check for conflicts with what is already verified. Only the configured models are ever used: on a usage limit the job waits, it never takes the paid fallback.
  */
 export function mapJobSteps(job: Job, deps: MapDeps): SagaStep[] {
   const repo = repoNamed(deps.config, job.repo);
@@ -225,8 +226,8 @@ export function mapJobSteps(job: Job, deps: MapDeps): SagaStep[] {
         const problem = outside ? `cites ${claim.file}, outside ${path}` : citationProblem(worktree, claim);
         if (problem !== undefined) checked.push({ ...base, reason: problem });
         else if (PLAIN_PROPERTIES.includes(claim.property)) {
-          const { verdict, reason, counter } = checkPlain(worktree, claim);
-          checked.push({ ...base, cited: true, status: verdict === "verified" ? "verified" : "unverified", refuted: verdict === "refuted", reason });
+          const { verdict, reason, counter, evidence } = checkPlain(worktree, claim);
+          checked.push({ ...base, cited: true, status: verdict === "verified" ? "verified" : "unverified", refuted: verdict === "refuted", reason, ...(evidence === undefined ? {} : { evidence }) });
           if (counter !== undefined) checked.push({ ...counter, source: "code", target: path, status: "verified", cited: true, refuted: false, reason: "read from package.json" });
         } else {
           open.push({ claim, index: checked.length });
@@ -245,8 +246,10 @@ export function mapJobSteps(job: Job, deps: MapDeps): SagaStep[] {
         }
         for (const [i, { index }] of open.entries()) {
           const claim = checked[index] as CheckedClaim;
-          const judged = judge(worktree, claim, verdicts.find((v) => v.id === i + 1));
-          checked[index] = { ...claim, ...judged, ...(failure === undefined ? {} : { reason: failure }) };
+          const verdict = verdicts.find((v) => v.id === i + 1);
+          const judged = judge(worktree, claim, verdict);
+          const shown = judged.refuted && verdict?.citation !== undefined ? { evidenceQuote: verdict.citation.quote } : {};
+          checked[index] = { ...claim, ...judged, ...shown, ...(failure === undefined ? {} : { reason: failure }) };
         }
       }
       log(`job ${job.step_id}: ${checked.filter((c) => c.status === "verified").length} of ${checked.length} claim(s) verified`);
@@ -255,5 +258,27 @@ export function mapJobSteps(job: Job, deps: MapDeps): SagaStep[] {
     compensate,
   };
 
-  return withRunLog([checkout, map, verify], { jobId: job.step_id, path: runLog, now });
+  /** One batched run over the verified pairs worded differently; only a cited `conflict` is kept as one. */
+  const compare: SagaStep = {
+    stepId: "cross-check",
+    run: async (context) => {
+      const mine = (obj(context.priorResults?.["verify"])["claims"] ?? []) as unknown as CheckedClaim[];
+      const pairs = conflictPairs(mine, otherClaims(claimRecords(readRunLog(runLog).lines), repo.name, path));
+      let answers: ConflictAnswer[] = [];
+      if (pairs.length > 0) {
+        try {
+          answers = parseConflicts(await ask("verifier", conflictPrompt(pairs), context));
+        } catch (error) {
+          if (error instanceof StepParked) throw error;
+          log(`job ${job.step_id}: the conflict check failed, so nothing is reported from it: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      // every pair asked is recorded, so this answer replaces an earlier one
+      const compared = pairs.map(({ a, b }, i) => ({ a: { ...a }, b: { ...b }, conflict: isConflict(worktree, answers.find((x) => x.id === i + 1)) }));
+      return { repo: repo.name, target: path, pairs: compared };
+    },
+    compensate,
+  };
+
+  return withRunLog([checkout, map, verify, compare], { jobId: job.step_id, path: runLog, now });
 }

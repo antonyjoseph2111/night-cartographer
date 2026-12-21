@@ -48,7 +48,7 @@ repos:
       files:
         - AGENTS.md
         - packages/docs/docs/contributing/index.md
-        - packages/cli/README.md
+        - packages/docs/docs/config/index.md
       modules:
         - packages/loot-core/src/server/api.ts
         - packages/loot-core/src/server/aql/compiler.ts

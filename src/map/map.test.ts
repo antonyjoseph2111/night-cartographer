@@ -21,13 +21,16 @@ import {
   extractJson,
   judge,
   MAX_CLAIMS,
+  MAX_PATH_CLAIMS,
+  isConflict,
   parseClaims,
+  parseConflicts,
   parseVerdicts,
   type CheckedClaim,
   type Claim,
 } from "./claims.js";
-import { claimKey, crossCheck } from "./crosscheck.js";
-import { claimFacts, claimRecords, contradictionText, knownKeys, onboardingMarkdown, wrongClaimText } from "./facts.js";
+import { claimKey, conflictPairs, crossCheck } from "./crosscheck.js";
+import { NO_CLAIMS, claimDecisions, claimFacts, claimRecords, contradictionText, excerpt, factText, knownKeys, onboardingMarkdown, wrongClaimText } from "./facts.js";
 import { FIXES_PER_MAP, fixJobsRun, mapJob, mapJobSteps, mapTargets, nextMapJob, type MapDeps } from "./job.js";
 import { mapperPrompt, verifierPrompt } from "./prompts.js";
 import { parseNightshiftYaml } from "../config/nightshift.js";
@@ -132,6 +135,13 @@ describe("claims parsing and plain checks", () => {
       verdict: "verified",
       reason: "packages/cli exists",
     });
+    writeFileSync(join(dir, "packages/cli/main.ts"), "");
+    writeFileSync(join(dir, "packages/cli/main.test.ts"), "");
+    expect(checkPlain(dir, { subject: "/packages/cli/main.js", property: "exists", value: "true", file: "README.md", line: 1, quote: "main.js" })).toEqual({
+      verdict: "refuted",
+      reason: "packages/cli/main.js does not exist (there is packages/cli/main.ts)",
+      evidence: "packages/cli/main.ts",
+    });
     expect(checkPlain(dir, { subject: "packages/*", property: "exists", value: "true", file: "README.md", line: 1, quote: "packages/*" }).verdict).toBe("unknown");
 
     expect(checkPlain(dir, { subject: ".#test", property: "script", value: "true", file: "README.md", line: 1, quote: "yarn test" })).toEqual({
@@ -141,6 +151,7 @@ describe("claims parsing and plain checks", () => {
     expect(checkPlain(dir, { subject: "@acme/cli#lint", property: "script", value: "true", file: "README.md", line: 1, quote: "yarn lint" })).toEqual({
       verdict: "refuted",
       reason: "package.json has no script lint",
+      evidence: "packages/cli/package.json:3",
     });
     expect(checkPlain(dir, { subject: "packages/cli#build", property: "script", value: "true", file: "README.md", line: 1, quote: "run build" }).verdict).toBe("verified");
 
@@ -198,7 +209,7 @@ describe("claims parsing and plain checks", () => {
 });
 
 describe("prompts and cross-checker", () => {
-  it("strips mapper reasoning from verifierPrompt and pairs doc-vs-code and module-vs-module contradictions", () => {
+  it("strips mapper reasoning from verifierPrompt and pairs doc-vs-code and module-vs-module claims", () => {
     const claims: Claim[] = [{ subject: "cart.total", property: "unit", value: "dollars", file: "README.md", line: 3, quote: "Total is dollars" }];
     const vPrompt = verifierPrompt(claims);
     expect(vPrompt).toContain('"subject": "cart.total"');
@@ -214,14 +225,20 @@ describe("prompts and cross-checker", () => {
     const otherDoc: CheckedClaim = { ...base, source: "doc", target: "AGENTS.md", subject: "cart.total", property: "unit", value: "cents", file: "AGENTS.md", line: 2, quote: "cents" };
 
     expect(claimKey(callerClaim)).toBe("cart.total|unit");
-    expect(crossCheck([docClaim, otherDoc])).toEqual([]);
-    const contradictions = crossCheck([docClaim, codeClaim, callerClaim, refutedCode]);
-    expect(contradictions).toHaveLength(2);
-    expect(contradictions[0]).toMatchObject({ a: docClaim, b: codeClaim });
-    expect(contradictions[1]).toMatchObject({ a: codeClaim, b: callerClaim });
-    expect(contradictionText(contradictions[0]!)).toContain('"Total is dollars"');
-    expect(contradictionText(contradictions[0]!)).toContain('"return cents;"');
-    expect(contradictionText(contradictions[0]!)).toContain("I open no PR for this.");
+    const all = [docClaim, codeClaim, callerClaim, refutedCode, otherDoc];
+    // verified claims in different words are not a contradiction by themselves
+    expect(crossCheck(all)).toEqual([]);
+    expect(conflictPairs(all, []).map(({ a, b }) => `${a.file} ${b.file}`).sort()).toEqual(["AGENTS.md src/checkout.ts", "README.md src/cart.ts", "src/cart.ts src/checkout.ts"]);
+
+    const refutedDoc: CheckedClaim = { ...docClaim, status: "unverified", refuted: true };
+    const contradictions = crossCheck([refutedDoc, codeClaim, callerClaim, refutedCode]);
+    expect(contradictions).toEqual([{ subject: "cart.total", property: "unit", a: refutedDoc, b: codeClaim }]);
+    expect(contradictionText(contradictions[0]!)).toBe(
+      '`README.md:3` says cart.total unit is dollars ("Total is dollars"), but `src/cart.ts:9` says cents ("return cents;"). I open no PR for this.',
+    );
+    // a disproved code claim is the Mapper's mistake, and an unverified one proves nothing
+    expect(crossCheck([refutedDoc, refutedCode, { ...codeClaim, status: "unverified" }])).toEqual([]);
+    expect(contradictionText({ subject: "cart.total", property: "unit", a: codeClaim, b: callerClaim })).toContain("but `src/checkout.ts:4` expects dollars");
   });
 
   it("tracks earlier claims proved wrong across nights and builds onboarding from verified claims only", () => {
@@ -266,6 +283,228 @@ describe("prompts and cross-checker", () => {
     expect(facts.wrong).toHaveLength(1);
     expect(wrongClaimText(facts.wrong[0]!)).toContain("I had verified cart.total · unit = cents (`src/cart.ts:5`); the verifier disproved it at src/cart.ts:5.");
     expect(onboardingMarkdown(facts)).toContain("Nothing verified yet.");
+  });
+});
+
+describe("cases from a live run on actual", () => {
+  const LINK =
+    "In case of doubt, check the source schema at [/packages/sync-server/src/load-config.js](https://github.com/actualbudget/actual/blob/45530638feaacf74c28fddb846ae91170a99d94e/packages/sync-server/src/load-config.js#L43)";
+  const PORT_LINE = "default: process.env.PORT ? process.env.PORT : 5006,";
+  const INDEX = "packages/docs/docs/config/index.md";
+  const CONFIG = "packages/sync-server/src/load-config.ts";
+  const portDoc = { subject: "sync-server.port", property: "default", value: "5006", file: INDEX, line: 2, quote: "The server listens on port 5006 by default." };
+  const portCode = { subject: "sync-server.port", property: "default", value: "process.env.PORT or 5006", file: CONFIG, line: 2, quote: PORT_LINE };
+  const cited = { file: CONFIG, line: 2, quote: PORT_LINE };
+  const nodeLine = "- `AGENTS.md:2` says Node >=22, but `package.json:4` needs >=22.18.0. I open no PR for this.";
+  const missingLine = `- \`${INDEX}:3\` points to \`packages/sync-server/src/load-config.js\`, which does not exist; there is \`${CONFIG}\` instead. I open no PR for this.`;
+
+  /** Maps the three targets; `compare` answers the one conflict check. */
+  async function mapActual(compare: () => ReturnType<typeof tirionOk>) {
+    const remote = makeRemoteRepo({
+      "AGENTS.md": "# AGENTS.md\nNode >=22 is required.\n",
+      "package.json": JSON.stringify({ name: "actual", engines: { node: ">=22.18.0" } }, null, 2),
+      [INDEX]: `# Configuring the Server\n${portDoc.quote}\n${LINK}\n`,
+      [CONFIG]: `export const port = {\n  ${PORT_LINE}\n};\n`,
+    });
+    const config = parseNightshiftYaml(`
+repos:
+  - name: actual
+    fork: acme/actual
+    sonarProjectKey: acme_actual
+    testCommand: "true"
+    defaultBranch: main
+    cloneUrl: ${remote.dir}
+    docs:
+      files: [AGENTS.md, ${INDEX}]
+      modules: [${CONFIG}]
+`);
+    const dataDir = tempDir();
+    const budget = () => openMapBudget({ repo: "actual", maxRuns: 20, dir: join(dataDir, "budget"), now: 0 });
+    const comparisons: string[] = [];
+    const runner: TirionRunner = async (inv) => {
+      const prompt = readFileSync(inv.args[inv.args.indexOf("--prompt") + 1]!.slice(1), "utf8");
+      if (prompt.includes("Map this documentation file: `AGENTS.md`")) {
+        return tirionOk(JSON.stringify({ claims: [{ subject: ".#node", property: "version", value: ">=22", file: "AGENTS.md", line: 2, quote: "Node >=22 is required." }] }));
+      }
+      if (prompt.includes(`Map this documentation file: \`${INDEX}\``)) {
+        const link = { subject: "/packages/sync-server/src/load-config.js", property: "exists", value: "true", file: INDEX, line: 3, quote: "[/packages/sync-server/src/load-config.js]" };
+        return tirionOk(JSON.stringify({ claims: [portDoc, link] }));
+      }
+      if (prompt.includes("Map this code module")) return tirionOk(JSON.stringify({ claims: [portCode] }));
+      if (prompt.includes("two claims about the same thing")) {
+        comparisons.push(prompt);
+        return compare();
+      }
+      return tirionOk(JSON.stringify({ verdicts: [{ id: 1, verdict: "confirmed", ...cited }] }));
+    };
+    const queue = openJobQueue({ filePath: queuePath(dataDir) });
+    const journal = new (await import("@future-agi/omega-core")).FileOmegaDurableTaskJournalStore(journalPath(dataDir));
+    const outcomes: string[] = [];
+    try {
+      for (const target of mapTargets(config)) submitJob(queue, mapJob(target, "2026-12-20"));
+      for (;;) {
+        const out = await processNextJob({ queue, journal, workerId: "w", handlers: { map: (job) => mapJobSteps(job, { config, dataDir, budget, githubToken: () => undefined, tirionRunner: runner }) } });
+        if (out.kind === "idle") break;
+        outcomes.push(out.kind);
+      }
+    } finally {
+      queue.close?.();
+    }
+    const report = await generateReport({ dataDir, timeZone: "UTC", now: Date.parse("2026-12-21T07:00:00Z") });
+    const from = report.main.indexOf("## For you to decide");
+    const decide = report.main.slice(from, report.main.indexOf("## Needs you")).split("\n").filter((line) => line.startsWith("- "));
+    return { outcomes, decide, comparisons, runs: budget().used(), report };
+  }
+
+  const answer = (value: "conflict" | "same" | "unsure", a: object = portDoc, b: object = portCode) => () => tirionOk(JSON.stringify({ pairs: [{ id: 1, answer: value, a, b }] }));
+
+  it("does not report 5006 against process.env.PORT or 5006, and does report the refuted doc claims", async () => {
+    const { outcomes, decide, comparisons, runs, report } = await mapActual(answer("same"));
+    expect(outcomes).toEqual(["done", "done", "done"]);
+    expect(decide).toEqual([nodeLine, missingLine]);
+    // one batched check, counted in the map budget with the 3 Mapper and 2 Verifier runs
+    expect(comparisons).toHaveLength(1);
+    expect(comparisons[0]).toContain('"value": "process.env.PORT or 5006"');
+    expect(comparisons[0]).not.toContain("load-config.js");
+    expect(runs).toBe(6);
+    const onboarding = readFileSync(report.onboardingPath, "utf8");
+    expect(onboarding).toContain(`- sync-server.port · default: process.env.PORT or 5006 (\`${CONFIG}:2\`)`);
+  });
+
+  it("reports two verified claims only when the check calls them a conflict and cites both sides", async () => {
+    const conflict = await mapActual(answer("conflict"));
+    expect(conflict.decide).toEqual([
+      nodeLine,
+      missingLine,
+      `- \`${INDEX}:2\` says sync-server.port default is 5006 ("${portDoc.quote}"), but \`${CONFIG}:2\` says process.env.PORT or 5006 ("${PORT_LINE}"). I open no PR for this.`,
+    ]);
+    expect((await mapActual(answer("unsure"))).decide).toEqual([nodeLine, missingLine]);
+    expect((await mapActual(answer("conflict", portDoc, { ...portCode, quote: "not on that line" }))).decide).toEqual([nodeLine, missingLine]);
+  });
+
+  it("reports nothing for the pairs when the check fails, and finishes the job", async () => {
+    const { outcomes, decide } = await mapActual(() => tirionOk("no JSON here"));
+    expect(outcomes).toEqual(["done", "done", "done"]);
+    expect(decide).toEqual([nodeLine, missingLine]);
+  });
+
+  it("waits on a usage limit in the check instead of dropping it", async () => {
+    const error = "usage limit: quota exhausted; resets in 3h 29m";
+    const { outcomes } = await mapActual(() => ({ exitCode: 1, signal: null, stderr: "", stdout: JSON.stringify({ exit_code: 1, exit_classification: "failure", error }) }));
+    expect(outcomes).toEqual(["done", "done", "held"]);
+  });
+
+  const claim = (over: Partial<CheckedClaim>): CheckedClaim => ({ ...portCode, source: "module", target: CONFIG, status: "verified", cited: true, refuted: false, reason: "ok", ...over });
+  const step = (at: string, name: string, data: Record<string, unknown>): RunLogLine => ({
+    kind: "step",
+    at,
+    jobId: "map:actual:2026-12-20:x",
+    step: name,
+    outcome: "ok",
+    durationMs: 1,
+    model: null,
+    sessionId: null,
+    prNumber: null,
+    gateStatus: null,
+    data: data as never,
+  });
+
+  it("goes by the newest answer about a pair, and only while both sides stand", () => {
+    const a = claim({ ...portDoc, source: "doc", target: INDEX });
+    const b = claim({});
+    const mapped = [
+      step("2026-12-20T22:00:00Z", "verify", { repo: "actual", target: INDEX, claims: [a] }),
+      step("2026-12-20T22:01:00Z", "verify", { repo: "actual", target: CONFIG, claims: [b] }),
+    ];
+    const compared = (at: string, conflict: boolean) => step(at, "cross-check", { repo: "actual", target: CONFIG, pairs: [{ a, b, conflict }] });
+    const count = (...lines: RunLogLine[]) => claimFacts([...mapped, ...lines]).contradictions.length;
+
+    expect(count(compared("2026-12-20T22:02:00Z", true))).toBe(1);
+    expect(count(compared("2026-12-20T22:02:00Z", true), compared("2026-12-20T22:03:00Z", false))).toBe(0);
+    const changed = step("2026-12-20T22:04:00Z", "verify", { repo: "actual", target: CONFIG, claims: [{ ...b, value: "5007" }] });
+    expect(count(compared("2026-12-20T22:02:00Z", true), changed)).toBe(0);
+  });
+
+  it("leaves plain claims, same words, two docs and one code file out of the conflict check", () => {
+    const code = claim({});
+    const doc = claim({ ...portDoc, source: "doc" });
+    expect(conflictPairs([code], [doc])).toEqual([{ a: doc, b: code }]);
+    expect(conflictPairs([code], [{ ...doc, value: "Process.env.PORT  or 5006" }])).toEqual([]);
+    expect(conflictPairs([doc], [{ ...doc, file: "AGENTS.md", value: "5007" }])).toEqual([]);
+    expect(conflictPairs([code, { ...code, line: 9, value: "5007" }], [])).toEqual([]);
+    expect(conflictPairs([{ ...code, property: "version" }], [{ ...doc, property: "version" }])).toEqual([]);
+    expect(conflictPairs([code], [{ ...doc, status: "unverified" }])).toEqual([]);
+    expect(conflictPairs([], [code, doc])).toEqual([]);
+    expect(() => parseConflicts('{"verdicts":[]}')).toThrow('no "pairs" list');
+    expect(parseConflicts('{"pairs":[{"id":"1","answer":"conflict"},{"id":2,"answer":"maybe"},{"id":3,"answer":"conflict","a":7}]}')).toEqual([
+      { id: 3, answer: "conflict", a: undefined, b: undefined },
+    ]);
+    expect(isConflict(tempDir(), undefined)).toBe(false);
+  });
+
+  it("asks the Mapper for facts first and keeps at most 8 path claims", () => {
+    const prompt = mapperPrompt("doc", "AGENTS.md");
+    expect(prompt).toContain("Behaviour, defaults, commands, versions and rules come first");
+    expect(prompt).toContain("at most 8 path claims");
+    const path = (i: number) => ({ subject: `src/${i}.ts`, property: "exists", value: "true", file: "AGENTS.md", line: 1, quote: "x" });
+    const rule = { ...path(0), subject: "commits", property: "rule", value: "run typecheck first" };
+    const { claims, dropped } = parseClaims(JSON.stringify({ claims: [...Array.from({ length: 12 }, (_, i) => path(i)), rule] }));
+    expect(claims.filter((c) => c.property === "exists")).toHaveLength(MAX_PATH_CLAIMS);
+    expect(claims.at(-1)?.property).toBe("rule");
+    expect(dropped).toBe(4);
+  });
+
+  it("puts facts first in onboarding.md and plain claims on one line per section", () => {
+    const at = (subject: string, property: string, value: string, line: number) => claim({ subject, property, value, line, file: "AGENTS.md", source: "doc", target: "AGENTS.md" });
+    const claims = [
+      at("packages/cli", "exists", "true", 3),
+      at(".#typecheck", "script", "true", 4),
+      at("tests", "rule", "run from the root", 5),
+      at("packages/old", "exists", "false", 6),
+      at("@acme/cli#lint", "script", "false", 7),
+      at("packages/core", "exists", "true", 8),
+    ];
+    const text = onboardingMarkdown({ ...NO_CLAIMS, onboarding: claims.map((c) => ({ ...c, repo: "actual" })) });
+    expect(text.split("## actual: AGENTS.md\n\n")[1]).toBe(
+      "- tests · rule: run from the root (`AGENTS.md:5`)\n" +
+        "- exists: `packages/cli` (:3), `packages/core` (:8); absent: `packages/old` (:6); scripts: `typecheck` (:4); no script: `lint` in @acme/cli (:7)\n",
+    );
+    expect(text).not.toContain("exists: true");
+    expect(factText(claims[0]!)).toBe("packages/cli exists");
+    expect(factText(claims[3]!)).toBe("packages/old is absent");
+    expect(factText(claims[1]!)).toBe(".#typecheck is a script");
+    expect(factText(claims[4]!)).toBe("@acme/cli#lint is not a script");
+  });
+
+  it("says in plain words what is wrong with each kind of refuted doc claim", () => {
+    const doc = (over: Partial<CheckedClaim>) => ({ ...claim({ file: "AGENTS.md", line: 3, source: "doc", status: "unverified", refuted: true, ...over }), repo: "actual" });
+    const lines = claimDecisions({
+      ...NO_CLAIMS,
+      refutedDocs: [
+        doc({ subject: ".#lint", property: "script", value: "true", evidence: "package.json:5" }),
+        doc({ subject: ".#test", property: "script", value: "false", evidence: "package.json:6" }),
+        doc({ subject: "src/a.ts", property: "exists", value: "false" }),
+        doc({ subject: "sync-server.port", property: "default", value: "80", quote: "Port 80.", evidence: `${CONFIG}:2`, evidenceQuote: PORT_LINE }),
+        doc({ subject: "api", property: "expects.unit", value: "cents", quote: "In cents.", evidence: "src/a.ts:1" }),
+        doc({ subject: ".#vitest", property: "version", value: "4", quote: "vitest 4", reason: "package.json says ^5.1.2" }),
+      ],
+    });
+    expect(lines).toEqual([
+      "`AGENTS.md:3` names the script `lint`, but `package.json:5` has no such script. I open no PR for this.",
+      "`AGENTS.md:3` says there is no script `test`, but `package.json:6` has it. I open no PR for this.",
+      "`AGENTS.md:3` says `src/a.ts` does not exist, but it does. I open no PR for this.",
+      `\`AGENTS.md:3\` says sync-server.port default is 80 ("Port 80."), but \`${CONFIG}:2\` shows otherwise: "${PORT_LINE}". I open no PR for this.`,
+      '`AGENTS.md:3` expects api unit to be cents ("In cents."), but `src/a.ts:1` shows otherwise. I open no PR for this.',
+      '`AGENTS.md:3` says .#vitest version is 4 ("vitest 4"), but package.json says ^5.1.2. I open no PR for this.',
+    ]);
+  });
+
+  it("cuts a long quote to what is needed", () => {
+    expect(excerpt(LINK, "load-config.js")).not.toContain("https://");
+    expect(excerpt(LINK, "load-config.js")).toContain("load-config.js");
+    expect(excerpt(LINK, "load-config.js").length).toBeLessThanOrEqual(62);
+    expect(excerpt(`${"a ".repeat(80)}end`, "missing")).toMatch(/^a a .*…$/);
+    expect(excerpt("short  one", "one")).toBe("short one");
   });
 });
 
@@ -389,7 +628,7 @@ repos:
         return tirionOk(
           JSON.stringify({
             verdicts: [
-              // Invented citation for the doc claim -> stays unverified, yet cited doc claim still participates in cross-check!
+              // Invented citation for the doc claim -> stays unverified, and unrefuted it contradicts nothing
               { id: 1, verdict: "confirmed", file: "src/nonexistent.ts", line: 1, quote: "dollars" },
             ],
           }),
@@ -436,17 +675,16 @@ repos:
       expect(report.facts.claims.checked).toBe(6);
       expect(report.facts.claims.verified).toBe(1);
       expect(report.facts.claims.unverified).toHaveLength(5);
-      // Both contradictions: README node version vs package.json, and README cart.total vs src/cart.ts
-      expect(report.facts.claims.contradictions).toHaveLength(2);
+      // README node version vs package.json; README cart.total was never refuted, so it is not one
+      expect(report.facts.claims.contradictions).toHaveLength(1);
       expect(report.main).toContain("## For you to decide");
-      expect(report.main).toContain('"Requires Node >= 18."');
-      expect(report.main).toContain('"Cart totals are stored in dollars."');
-      expect(report.main).toContain('"export const TOTAL_UNIT = \'cents\';"');
-      expect(report.main).toContain("I open no PR for this.");
+      expect(report.main).toContain("- `README.md:2` says Node >=18, but `package.json:4` needs >=22. I open no PR for this.");
+      expect(report.main).toContain("- `README.md:4` points to `src/ghost.ts`, which does not exist. I open no PR for this.");
+      expect(report.main).not.toContain("Cart totals are stored in dollars.");
       expect(report.json.facts.claims.checked).toBe(6);
       expect(report.json.facts.claims.verified).toBe(1);
       expect(report.json.facts.claims.unverifiedCount).toBe(5);
-      expect(report.json.facts.claims.contradictions).toHaveLength(2);
+      expect(report.json.facts.claims.contradictions).toHaveLength(1);
 
       const onboard = readFileSync(report.onboardingPath, "utf8");
       expect(onboard).toContain("cart.total · unit: cents (`src/cart.ts:1`)");

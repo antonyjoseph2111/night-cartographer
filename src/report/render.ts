@@ -1,4 +1,4 @@
-import { contradictionText, wrongClaimText } from "../map/facts.js";
+import { claimDecisions, factText, wrongClaimText } from "../map/facts.js";
 import { isMapJob, isSweepJob, parseFixJobId, type FixJob, type NightFacts } from "./facts.js";
 
 /**
@@ -253,7 +253,7 @@ function needsYou(facts: NightFacts): string[] {
   return items;
 }
 
-/** One line per fix or contradiction left for a human: why, what could be done, and any closed PR. */
+/** One line per fix, refuted doc claim or conflict left for a human: why, what could be done, and any closed PR. */
 function decisionItems(facts: NightFacts): string[] {
   const fixDecisions = facts.fixJobs.flatMap((job) => {
     if (job.decision === undefined) return [];
@@ -262,7 +262,7 @@ function decisionItems(facts: NightFacts): string[] {
     const pr = job.prNumber === undefined ? "No PR." : `I closed ${prRef(job)}.`;
     return [`**${issueName(job)}**${where}: ${job.decision.reason} Options: ${options} ${pr}`];
   });
-  return [...fixDecisions, ...facts.claims.contradictions.map(contradictionText)];
+  return [...fixDecisions, ...claimDecisions(facts.claims)];
 }
 
 const cell = (value: string | number | undefined): string => {
@@ -300,7 +300,7 @@ function details(facts: NightFacts, events: readonly Timed[], wrong: readonly st
       `- Earlier claims proved wrong: ${facts.claims.wrong.length}`,
     );
     for (const c of facts.claims.unverified) {
-      out.push(`- Unverified \`${c.file}:${c.line}\` (${c.subject} · ${c.property} = ${c.value}): ${c.reason}`);
+      out.push(`- Unverified \`${c.file}:${c.line}\` (${factText(c)}): ${c.reason}`);
     }
   }
   out.push("", "### Timeline", "");

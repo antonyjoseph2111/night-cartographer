@@ -1,4 +1,5 @@
-import { MAX_CLAIMS, type Claim } from "./claims.js";
+import { MAX_CLAIMS, MAX_PATH_CLAIMS, type Claim } from "./claims.js";
+import type { ClaimPair } from "./crosscheck.js";
 
 const READ_ONLY = "Read only: do not create, edit or delete any file, and do not run commands that write.";
 
@@ -9,6 +10,8 @@ export function mapperPrompt(kind: "doc" | "module", path: string, knownKeys: re
     READ_ONLY,
     "",
     kind === "doc" ? "List the checkable facts it states about the code." : "List the facts a newcomer must know: units, nullability, error contracts, ordering, defaults, ports.",
+    "Behaviour, defaults, commands, versions and rules come first: what the code does or what a contributor must do.",
+    `That a path exists is the least useful fact: at most ${MAX_PATH_CLAIMS} path claims, and first those the file links to or tells the reader to open.`,
     "What the module relies on from another symbol is `expects.<property>` on that symbol.",
     "",
     "Each claim has subject, property, value, file (relative to the repository root), line and quote.",
@@ -22,6 +25,27 @@ export function mapperPrompt(kind: "doc" | "module", path: string, knownKeys: re
     "",
     `At most ${MAX_CLAIMS} claims. Reply with only this JSON:`,
     '{"claims":[{"subject":"","property":"","value":"","file":"","line":1,"quote":""}]}',
+  ].join("\n");
+}
+
+/** Asks which pairs of verified claims really conflict, as one batch. */
+export function conflictPrompt(pairs: readonly ClaimPair[]): string {
+  const side = ({ value, file, line, quote }: Claim) => ({ value, file, line, quote });
+  return [
+    "Each pair below is two claims about the same thing, in different words. Each was checked against the code on its own and held.",
+    "Read the code and decide whether the two really conflict.",
+    READ_ONLY,
+    "",
+    "For each id answer:",
+    "`same`: both can be true: the same thing in other words, one with more detail, or each about another case.",
+    "`conflict`: they cannot both be true.",
+    "`unsure`: you cannot tell.",
+    "`conflict` needs a citation for side `a` and one for side `b`: file, line and the exact quote on that line.",
+    "",
+    JSON.stringify(pairs.map(({ a, b }, i) => ({ id: i + 1, subject: a.subject, property: a.property, a: side(a), b: side(b) })), null, 2),
+    "",
+    "Reply with only this JSON:",
+    '{"pairs":[{"id":1,"answer":"unsure","a":{"file":"","line":1,"quote":""},"b":{"file":"","line":1,"quote":""}}]}',
   ].join("\n");
 }
 

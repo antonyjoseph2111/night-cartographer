@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { basename, join, relative, resolve, sep } from "node:path";
-import { trimTrailingSlashes } from "../sonar/strings.js";
+import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
+import { trimLeadingSlashes, trimTrailingSlashes } from "../sonar/strings.js";
 
 /** A claim as the Mapper states it. Nothing else the model says is kept. */
 export interface Claim {
@@ -23,8 +23,13 @@ export interface CheckedClaim extends Claim {
   /** Something with a valid citation says the claim is wrong. */
   readonly refuted: boolean;
   readonly reason: string;
-  /** `file:line` the Verifier cited. */
+  /**
+   * What shows it: the `file:line` the Verifier or plain code found, or for a missing path the file
+   * that is there under another extension.
+   */
   readonly evidence?: string;
+  /** The line the Verifier disproved it with. */
+  readonly evidenceQuote?: string;
 }
 
 export type Citation = Pick<Claim, "file" | "line" | "quote">;
@@ -32,6 +37,8 @@ export type Citation = Pick<Claim, "file" | "line" | "quote">;
 /** Claims about these are decided by plain code only. */
 export const PLAIN_PROPERTIES: readonly string[] = ["exists", "script", "version"];
 export const MAX_CLAIMS = 30;
+/** "This path exists" is the dullest fact: only so many per map. */
+export const MAX_PATH_CLAIMS = 8;
 const MIN_QUOTE = 3;
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -71,7 +78,11 @@ export function parseClaims(text: string | null): { claims: Claim[]; dropped: nu
   const json = extractJson(text);
   const list = isRecord(json) ? json["claims"] : undefined;
   if (!Array.isArray(list)) throw new Error('the reply has no "claims" list');
-  const claims = list.map(toClaim).filter((c): c is Claim => c !== undefined).slice(0, MAX_CLAIMS);
+  let paths = 0;
+  const claims = list
+    .map(toClaim)
+    .filter((c): c is Claim => c !== undefined && (c.property !== "exists" || ++paths <= MAX_PATH_CLAIMS))
+    .slice(0, MAX_CLAIMS);
   return { claims, dropped: list.length - claims.length };
 }
 
@@ -101,10 +112,12 @@ export interface PlainCheck {
   readonly reason: string;
   /** What package.json really says, with its own citation. */
   readonly counter?: Claim;
+  /** As `CheckedClaim.evidence`, for a refuted claim. */
+  readonly evidence?: string;
 }
 
 const unknown = (reason: string): PlainCheck => ({ verdict: "unknown", reason });
-const refuted = (reason: string, counter?: Claim): PlainCheck => ({ verdict: "refuted", reason, ...(counter === undefined ? {} : { counter }) });
+const refuted = (reason: string, shown: Pick<PlainCheck, "counter" | "evidence"> = {}): PlainCheck => ({ verdict: "refuted", reason, ...shown });
 const verified = (reason: string): PlainCheck => ({ verdict: "verified", reason });
 
 function readPackage(dir: string): Record<string, unknown> | undefined {
@@ -163,12 +176,28 @@ function declaredVersion(root: string, dir: string, name: string): (Citation & {
   return found === undefined ? undefined : { ...found, value: manager.slice(name.length + 1) };
 }
 
+/** Files beside a missing `path` with its name and another extension. */
+function otherExtensions(root: string, path: string): string[] {
+  const extension = extname(path);
+  const dir = inside(root, dirname(path));
+  if (extension === "" || dir === undefined || !statSync(dir).isDirectory()) return [];
+  const name = basename(path, extension);
+  return readdirSync(dir)
+    .filter((entry) => basename(entry, extname(entry)) === name && extname(entry) !== "")
+    .sort()
+    .map((entry) => join(dirname(path), entry));
+}
+
 function checkPath(root: string, claim: Claim): PlainCheck {
-  const path = trimTrailingSlashes(claim.subject);
+  // a leading slash in a doc's link means the repository root
+  const path = trimLeadingSlashes(trimTrailingSlashes(claim.subject));
   if (path.includes("*")) return unknown("a path pattern cannot be checked");
   if (!claim.quote.includes(basename(path))) return unknown("the quote does not name the path");
   const exists = inside(root, path) !== undefined;
-  return exists === (claim.value !== "false") ? verified(`${path} ${exists ? "exists" : "is absent"}`) : refuted(`${path} ${exists ? "exists" : "does not exist"}`);
+  if (exists === (claim.value !== "false")) return verified(`${path} ${exists ? "exists" : "is absent"}`);
+  if (exists) return refuted(`${path} exists`);
+  const found = otherExtensions(root, path).join(", ");
+  return found === "" ? refuted(`${path} does not exist`) : refuted(`${path} does not exist (there is ${found})`, { evidence: found });
 }
 
 /** `script` and `version` claims have the subject `<package>#<name>`. */
@@ -182,7 +211,10 @@ function checkPackage(root: string, claim: Claim): PlainCheck {
     if (!claim.quote.includes(name)) return unknown("the quote does not name the script");
     const scripts = readPackage(dir)?.["scripts"];
     const exists = isRecord(scripts) && typeof scripts[name] === "string";
-    return exists === (claim.value !== "false") ? verified(`package.json ${exists ? "has" : "has no"} script ${name}`) : refuted(`package.json ${exists ? "has" : "has no"} script ${name}`);
+    const reason = `package.json ${exists ? "has" : "has no"} script ${name}`;
+    if (exists === (claim.value !== "false")) return verified(reason);
+    const at = packageLine(root, dir, undefined, exists ? name : "scripts");
+    return refuted(reason, { evidence: at === undefined ? relative(root, join(dir, "package.json")) : `${at.file}:${at.line}` });
   }
   const digits = /\d+(?:\.\d+)*/.exec(claim.value)?.[0];
   if (digits === undefined || !claim.quote.includes(digits)) return unknown("the quote does not state the version");
@@ -190,7 +222,7 @@ function checkPackage(root: string, claim: Claim): PlainCheck {
   if (declared === undefined) return unknown(`package.json declares no version for ${name}`);
   if (range(declared.value) === range(claim.value)) return verified(`package.json says ${declared.value}`);
   const { value, ...citation } = declared;
-  return refuted(`package.json says ${value}`, { subject: claim.subject, property: "version", value, ...citation });
+  return refuted(`package.json says ${value}`, { counter: { subject: claim.subject, property: "version", value, ...citation }, evidence: `${citation.file}:${citation.line}` });
 }
 
 /** Checks a `path exists`, package script or version claim against the files. */
@@ -204,19 +236,50 @@ export interface Verdict {
   readonly citation: Citation | undefined;
 }
 
+/** A `file`, `line` and `quote` the model gave, or undefined when one is missing. */
+function toCitation(value: unknown): Citation | undefined {
+  if (!isRecord(value)) return undefined;
+  const file = asText(value["file"]);
+  const quote = asText(value["quote"]);
+  const line = value["line"];
+  return file && quote && typeof line === "number" && Number.isInteger(line) && line > 0 ? { file: file.replace(/^\.\//, ""), line, quote } : undefined;
+}
+
 /** The Verifier's verdicts. Throws when the reply is not `{"verdicts": [...]}`. */
 export function parseVerdicts(text: string | null): Verdict[] {
   const json = extractJson(text);
   const list = isRecord(json) ? json["verdicts"] : undefined;
   if (!Array.isArray(list)) throw new Error('the reply has no "verdicts" list');
   return list.filter(isRecord).flatMap((entry): Verdict[] => {
-    const { id, verdict, line } = entry;
-    const file = asText(entry["file"]);
-    const quote = asText(entry["quote"]);
+    const { id, verdict } = entry;
     if (typeof id !== "number" || (verdict !== "confirmed" && verdict !== "disproved" && verdict !== "unsure")) return [];
-    const citation = file && quote && typeof line === "number" && Number.isInteger(line) && line > 0 ? { file: file.replace(/^\.\//, ""), line, quote } : undefined;
-    return [{ id, verdict, citation }];
+    return [{ id, verdict, citation: toCitation(entry) }];
   });
+}
+
+/** One answer of the check for conflicts between two verified claims, with a citation for each side. */
+export interface ConflictAnswer {
+  readonly id: number;
+  readonly answer: "conflict" | "same" | "unsure";
+  readonly a: Citation | undefined;
+  readonly b: Citation | undefined;
+}
+
+/** Throws when the reply is not `{"pairs": [...]}`. */
+export function parseConflicts(text: string | null): ConflictAnswer[] {
+  const json = extractJson(text);
+  const list = isRecord(json) ? json["pairs"] : undefined;
+  if (!Array.isArray(list)) throw new Error('the reply has no "pairs" list');
+  return list.filter(isRecord).flatMap((entry): ConflictAnswer[] => {
+    const { id, answer } = entry;
+    if (typeof id !== "number" || (answer !== "conflict" && answer !== "same" && answer !== "unsure")) return [];
+    return [{ id, answer, a: toCitation(entry["a"]), b: toCitation(entry["b"]) }];
+  });
+}
+
+/** True only for `conflict` with a citation that holds on both sides. */
+export function isConflict(root: string, answer: ConflictAnswer | undefined): boolean {
+  return answer?.answer === "conflict" && [answer.a, answer.b].every((citation) => citation !== undefined && citationProblem(root, citation) === undefined);
 }
 
 type Judged = Pick<CheckedClaim, "status" | "refuted" | "reason" | "evidence">;

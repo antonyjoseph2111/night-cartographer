@@ -111,5 +111,5 @@ Both files are generated deterministically from the same `NightFacts` parsed out
 - `verified`: `number`
 - `unverifiedCount`: `number`
 - `unverified`: `Claim[]`
-- `contradictions`: `{ repo: string, subject: string, property: string, a: Claim, b: Claim }[]`
+- `contradictions`: `{ repo: string, subject: string, property: string, a: Claim, b: Claim }[]`; either `a` is a refuted doc claim and `b` verified code, or both are verified and the conflict check called them a conflict
 - `wrong`: `{ repo: string, was: Claim, now: Claim }[]`

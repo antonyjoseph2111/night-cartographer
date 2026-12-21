@@ -14,6 +14,27 @@ export function trimLeadingSlashes(s: string): string {
   return s.slice(start);
 }
 
+/** `s` with each Markdown link `[text](address)` cut down to its text. */
+export function dropLinkTargets(s: string): string {
+  let out = "";
+  let from = 0;
+  for (let at = s.indexOf("]("); at >= 0; at = s.indexOf("](", from)) {
+    // both searches stay within what is consumed next, so this stays linear
+    const text = s.slice(from, at);
+    const open = text.lastIndexOf("[");
+    if (open < 0) {
+      out += s.slice(from, at + 2);
+      from = at + 2;
+      continue;
+    }
+    const close = s.indexOf(")", at + 2);
+    if (close < 0) break;
+    out += text.slice(0, open) + text.slice(open + 1);
+    from = close + 1;
+  }
+  return out + s.slice(from);
+}
+
 /** One-character test for what a regex `\s` matches (the same set `trim` removes). */
 const isSpace = (ch: string): boolean => ch.trim() === "";
 

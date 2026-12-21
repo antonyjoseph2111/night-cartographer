@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { filterIssues } from "../sonar/issue-filter.js";
 import { tempDir } from "../test-helpers.js";
 import {
+  normalizePathPrefix,
   DEFAULT_CLONE_TIMEOUT_MS,
   DEFAULT_CONFIG,
   DEFAULT_GATE_TIMEOUT_MS,
@@ -258,6 +259,14 @@ limits:
   });
 });
 
+describe("normalizePathPrefix", () => {
+  it("strips a leading ./ and any trailing slashes", () => {
+    expect(normalizePathPrefix(" ./packages/sync-server// ")).toBe("packages/sync-server");
+    expect(normalizePathPrefix("a//b")).toBe("a//b");
+    expect(normalizePathPrefix("///")).toBe("");
+  });
+});
+
 describe("loadNightshiftConfig", () => {
   it("the repo's nightshift.yaml holds the documented models, limits, and actual monorepo config", () => {
     const cfg = loadNightshiftConfig(REPO_CONFIG);
@@ -282,7 +291,7 @@ describe("loadNightshiftConfig", () => {
       "packages/sync-server",
     ]);
     expect(actual.map).toEqual({
-      files: ["AGENTS.md", "packages/docs/docs/contributing/index.md", "packages/cli/README.md"],
+      files: ["AGENTS.md", "packages/docs/docs/contributing/index.md", "packages/docs/docs/config/index.md"],
       modules: [
         "packages/loot-core/src/server/api.ts",
         "packages/loot-core/src/server/aql/compiler.ts",
