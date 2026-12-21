@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { WorkQueue } from "@future-agi/omega-core";
+import type { WorkQueue, WorkQueueItem } from "@future-agi/omega-core";
 import type { JsonObject, JsonValue } from "@future-agi/omega-core";
 import {
   describeModel,
@@ -12,7 +12,7 @@ import {
   type RepoConfig,
 } from "../config/nightshift.js";
 import type { GitHubClient } from "../github/client.js";
-import type { Job } from "../jobs/job.js";
+import { jobFromItem, type Job } from "../jobs/job.js";
 import { selectModel } from "../jobs/tirion-job.js";
 import { StepParked, type SagaStep } from "../saga/saga.js";
 import { DEFAULT_POLL, nextDelay, type PrGateOptions, type SonarClient } from "../sonar/client.js";
@@ -23,10 +23,11 @@ import type { SonarIssue } from "../sonar/types.js";
 import { killRecordedGroup, pidFilePath } from "../tirion/process-group.js";
 import type { TirionRunner } from "../tirion/runner.js";
 import { tirionStep } from "../tirion/step.js";
-import type { JobContext } from "../worker/process.js";
+import type { Hold, JobContext } from "../worker/process.js";
 import { GATE_WAIT_REASON_PREFIX } from "../worker/process.js";
 import { nextNightStart, type TirionBudget } from "./budget.js";
 import { changeViolations } from "./change-guard.js";
+import { LOW_DISK_BYTES, LOW_DISK_RETRY_MS, freeBytesAt, gib } from "./disk.js";
 import {
   changedFilesBetween,
   commitAll,
@@ -38,6 +39,7 @@ import {
   mergeBase,
   pushBranch,
   readChanges,
+  removeWorktree,
   resetTo,
   runTestCommands,
   squashOnto,
@@ -113,6 +115,49 @@ export interface GatekeeperDeps {
   readonly sleep?: (ms: number) => Promise<void>;
   readonly now?: () => number;
   readonly log?: (message: string) => void;
+  /** Removes a finished job's worktree (a test fake replaces git). */
+  readonly removeWorktree?: typeof removeWorktree;
+  /** Free bytes on the disk holding a path (a test fake replaces statfs). */
+  readonly freeBytesAt?: (path: string) => number;
+}
+
+// ---- finished jobs leave no worktree behind ----
+
+const worktreesDir = (dataDir: string): string => join(dataDir, "worktrees");
+
+/**
+ * Removes the worktree of a job that is finished for good (its branch, the base clone and everything outside
+ * data/worktrees stay). A failure is logged and swallowed: clearing up must never fail the job.
+ */
+export async function dropWorktree(deps: Pick<GatekeeperDeps, "dataDir" | "log" | "removeWorktree">, repoName: string, stepId: string): Promise<void> {
+  const root = worktreesDir(deps.dataDir);
+  try {
+    await (deps.removeWorktree ?? removeWorktree)(join(deps.dataDir, "repos", safeId(repoName)), root, join(root, safeId(stepId)));
+  } catch (error) {
+    deps.log?.(`job ${stepId}: could not remove its worktree, carrying on: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+/** Queue states a job never leaves: its worktree is never used again. */
+const FINISHED_STATES: ReadonlySet<string> = new Set(["done", "failed", "dead"]);
+
+/** At worker start: removes the worktrees of fix jobs that finished in an earlier run (for example one that crashed). */
+export async function dropFinishedWorktrees(deps: Pick<GatekeeperDeps, "dataDir" | "log" | "removeWorktree">, items: readonly WorkQueueItem[]): Promise<number> {
+  let removed = 0;
+  for (const item of items) {
+    if (item.kind !== SONAR_FIX_TYPE || !FINISHED_STATES.has(item.state)) continue;
+    let job: Job;
+    try {
+      job = jobFromItem(item);
+    } catch {
+      continue;
+    }
+    if (!existsSync(join(worktreesDir(deps.dataDir), safeId(job.step_id)))) continue;
+    await dropWorktree(deps, job.repo, job.step_id);
+    removed++;
+  }
+  if (removed > 0) deps.log?.(`removed ${removed} leftover worktree(s) of finished fix jobs`);
+  return removed;
 }
 
 // ---- reading earlier rounds from the journal ----
@@ -606,8 +651,26 @@ export function sonarFixSteps(job: Job, context: JobContext, deps: GatekeeperDep
     compensate: () => undefined,
   };
 
+  /**
+   * Removes the worktree once the job is over: after `done`, and when a step fails (a failure is final: the
+   * queue never retries it). A parked step is waiting or will be retried, so it keeps its worktree.
+   */
+  const releasingWorktree = (step: SagaStep): SagaStep => ({
+    ...step,
+    run: async (stepContext) => {
+      try {
+        const result = await step.run(stepContext);
+        if (step.stepId === doneStep.stepId) await dropWorktree(deps, job.repo, job.step_id);
+        return result;
+      } catch (error) {
+        if (!(error instanceof StepParked)) await dropWorktree(deps, job.repo, job.step_id);
+        throw error;
+      }
+    },
+  });
+
   const roundSteps = Array.from({ length: rounds + 1 }, (_, r) => [fixStep(r), testStep(r), prStep(r), gateStep(r)]).flat();
-  return withRunLog([worktreeStep, ...roundSteps, doneStep], { jobId: job.step_id, path: runLogPath(dataDir), now });
+  return withRunLog([worktreeStep, ...roundSteps, doneStep].map(releasingWorktree), { jobId: job.step_id, path: runLogPath(dataDir), now });
 }
 
 /** The saga of a sonar-sweep job: one step that sweeps the repo's project and enqueues its top issues. */
@@ -646,6 +709,28 @@ export function budgetAdmission(budget: TirionBudget) {
 }
 
 /**
+ * Holds a fix job that has no worktree yet while the disk holding them has less than `minFreeBytes` free, so the
+ * worker waits for space instead of crashing on ENOSPC. A job that already has its worktree needs no new space.
+ */
+export function diskAdmission(
+  dataDir: string,
+  freeBytes: (path: string) => number = freeBytesAt,
+  minFreeBytes: number = LOW_DISK_BYTES,
+  retryMs: number = LOW_DISK_RETRY_MS,
+) {
+  return (job: Job, now: number): Hold | undefined => {
+    if (job.type !== SONAR_FIX_TYPE || existsSync(join(worktreesDir(dataDir), safeId(job.step_id)))) return undefined;
+    let free: number;
+    try {
+      free = freeBytes(dataDir);
+    } catch {
+      return undefined; // unknown free space must not stop the night
+    }
+    return free < minFreeBytes ? { reason: `low disk: ${gib(free)} GiB free`, until: now + retryMs } : undefined;
+  };
+}
+
+/**
  * Enforces both tonight's Tirion spend budget and the per-repo concurrent in-flight PR cap.
  * Jobs that already have an open in-flight PR are always admitted so they can finish polling or
  * repairing and free their slot.
@@ -655,11 +740,14 @@ export function gatekeeperAdmission(
   inFlight: InFlightPrTracker,
   config: NightshiftConfig,
   queue?: Pick<WorkQueue, "list">,
+  disk?: (job: Job, now: number) => Hold | undefined,
 ) {
   const budgetCheck = budgetAdmission(budget);
   return (job: Job, now: number) => {
     if (job.type !== SONAR_FIX_TYPE) return undefined;
     if (inFlight.has(job.repo, job.step_id)) return undefined;
+    const lowDisk = disk?.(job, now);
+    if (lowDisk !== undefined) return lowDisk;
     const budgetHold = budgetCheck(job, now);
     if (budgetHold !== undefined) return budgetHold;
     const repo = repoNamed(config, job.repo);

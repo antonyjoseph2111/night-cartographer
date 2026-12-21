@@ -1,5 +1,5 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeFork } from "../../test/fixtures/gatekeeper/fakes.js";
 import { resetGitBinCache } from "../git-bin.js";
@@ -13,6 +13,7 @@ import {
   ensureWorktreeInstalled,
   git,
   gitAuthEnv,
+  removeWorktree,
   runCommand,
   runTestCommands,
   runTests,
@@ -57,6 +58,49 @@ describe("worktrees", () => {
     vi.stubEnv("NIGHTSHIFT_GIT_BIN", slowGit);
     resetGitBinCache();
     await expect(git(clone, ["status"], { remoteUrl: fork, timeoutMs: 50 })).rejects.toThrow(/git status failed \(exit 137\)/);
+  });
+
+  it("removes a worktree with its node_modules but keeps the branch and the clone, and repeats safely", async () => {
+    const fork = makeFork();
+    const clone = join(tempDir(), "clone");
+    await ensureClone(clone, "main", { remoteUrl: fork });
+    const root = join(tempDir(), "worktrees");
+    const wt = join(root, "job-1");
+    await ensureWorktree(clone, wt, "nightshift/x", "main");
+    mkdirSync(join(wt, "node_modules", "dep"), { recursive: true });
+    writeFileSync(join(wt, "node_modules", "dep", "index.js"), "x");
+    writeFileSync(join(wt, "uncommitted.txt"), "x");
+
+    await removeWorktree(clone, root, wt);
+    expect(existsSync(wt)).toBe(false);
+    expect(await git(clone, ["worktree", "list", "--porcelain"])).not.toContain("job-1");
+    expect(await git(clone, ["branch", "--list", "nightshift/x"])).toContain("nightshift/x");
+    expect(existsSync(join(clone, ".git"))).toBe(true);
+    expect(existsSync(root)).toBe(true);
+
+    // a worktree that is already gone (a replayed job) is not an error
+    await removeWorktree(clone, root, wt);
+    // and a directory deleted behind git's back is pruned
+    await ensureWorktree(clone, wt, "nightshift/x", "main");
+    rmSync(wt, { recursive: true, force: true });
+    await removeWorktree(clone, root, wt);
+    expect(await git(clone, ["worktree", "list", "--porcelain"])).not.toContain("job-1");
+    // a missing clone is not an error either
+    await removeWorktree(join(tempDir(), "no-clone"), root, wt);
+  });
+
+  it("refuses to remove anything but a direct child of the worktrees directory", async () => {
+    const fork = makeFork();
+    const clone = join(tempDir(), "clone");
+    await ensureClone(clone, "main", { remoteUrl: fork });
+    const root = join(tempDir(), "worktrees");
+    const outside = join(tempDir(), "precious");
+    mkdirSync(join(outside, "keep"), { recursive: true });
+    for (const target of [outside, clone, root, join(root, "a", "b"), join(root, "..", "precious"), dirname(root)]) {
+      await expect(removeWorktree(clone, root, target)).rejects.toThrow("refusing to remove");
+    }
+    expect(existsSync(join(outside, "keep"))).toBe(true);
+    expect(existsSync(join(clone, ".git"))).toBe(true);
   });
 
   it("prepares a base checkout, reuses yarn cache in worktrees, and re-installs only when yarn.lock changes", async () => {

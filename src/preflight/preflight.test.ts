@@ -74,7 +74,7 @@ function passingDeps(omegaHome: string): PreflightDeps {
     checkGitBin: () => "/usr/bin/git",
     configExists: () => true,
     loadConfig: () => SAMPLE_CONFIG,
-    freeBytesAt: () => 20 * 1024 * 1024 * 1024,
+    freeBytesAt: () => 30 * 1024 * 1024 * 1024,
     sonarFetch: async (url) => {
       const path = new URL(url).pathname.replace(/^\/+/, "");
       if (path === "api/authentication/validate") return { status: 200, ok: true, text: async () => '{"valid":true}' };
@@ -113,6 +113,7 @@ function passingDeps(omegaHome: string): PreflightDeps {
 
 describe("parsePreflightArgs", () => {
   it("uses defaults and parses flags", () => {
+    expect(DEFAULT_MIN_FREE_BYTES).toBe(25 * 1024 ** 3);
     expect(parsePreflightArgs([])).toEqual({
       configPath: "nightshift.yaml",
       dataDir: ".",
@@ -221,6 +222,15 @@ describe("runPreflight", () => {
     expect(result.report).toContain("max_fallback_runs=10");
     expect(result.report).not.toContain("secret-sonar-token");
     expect(result.report).not.toContain("secret-gh-token");
+  });
+
+  it("needs 25 GiB free by default, and --min-free-gb changes that", async () => {
+    const base = { ...passingDeps(tempDir()), freeBytesAt: () => 20 * 1024 ** 3 };
+    const low = await runPreflight(parsePreflightArgs([]), base);
+    expect(low.ok).toBe(false);
+    expect(low.checks.find((c) => c.name === "disk-space")).toMatchObject({ ok: false, detail: expect.stringContaining("need at least 25.00 GiB") });
+    const relaxed = await runPreflight(parsePreflightArgs(["--min-free-gb", "2"]), base);
+    expect(relaxed.checks.find((c) => c.name === "disk-space")?.ok).toBe(true);
   });
 
   it("fails on empty repos, bad Sonar, missing GitHub push/scope, failing repo tests, or missing config", async () => {
