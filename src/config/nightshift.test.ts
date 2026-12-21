@@ -2,6 +2,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { filterIssues } from "../sonar/issue-filter.js";
 import { tempDir } from "../test-helpers.js";
 import {
   DEFAULT_CONFIG,
@@ -63,6 +64,20 @@ describe("repos, sonar_fix and budget", () => {
     expect(bad([{ ...repo, packages: { "": { commands: ["x"] } } }])).toThrow("package prefix must be non-blank");
     expect(bad([{ ...repo, packages: { "packages/a": { commands: [] } } }])).toThrow("commands must not be empty");
     expect(bad([repo, repo])).toThrow('repos: duplicate name "shop"');
+  });
+
+  it("reads the issues path filter and refuses one that would not do what it says", () => {
+    const issues = { include: ["src/**/*.ts"], exclude: ["**/migrations/**"] };
+    const parse = (value: unknown) => parseNightshiftConfig({ repos: [{ ...repo, issues: value }] }).repos[0]?.issues;
+    expect(parse(issues)).toEqual(issues);
+    expect(parse({ exclude: [" a "] })).toEqual({ exclude: ["a"] });
+    expect(parse(null)).toBeUndefined();
+    expect(() => parse(["src"])).toThrow("repos[0].issues must be a mapping with include and/or exclude");
+    expect(() => parse({ excludes: ["a"] })).toThrow("repos[0].issues.excludes is not a setting; use include or exclude");
+    expect(() => parse({ include: [] })).toThrow("repos[0].issues.include must be a non-empty list of path globs");
+    expect(() => parse({ include: "src/**" })).toThrow("must be a non-empty list");
+    expect(() => parse({ exclude: [""] })).toThrow("repos[0].issues.exclude entries must be non-blank strings");
+    expect(() => parse({ include: ["a.{ts"] })).toThrow('repos[0].issues.include: glob "a.{ts" has an unclosed {');
   });
 
   it("parses explicit owner/repo/base, per-package commands, typechecks, and timeouts", () => {
@@ -243,6 +258,29 @@ describe("loadNightshiftConfig", () => {
       "packages/desktop-client",
       "packages/sync-server",
     ]);
+  });
+
+  it("the actual repo only takes script files of its three packages, never a migration", () => {
+    const { issues } = repoNamed(loadNightshiftConfig(REPO_CONFIG), "actual");
+    const allowed = (path: string) => filterIssues([{ key: "k", rule: "r", message: "", component: `p:${path}`, path, line: undefined, type: undefined, severity: undefined, impacts: [] }], issues).leftOut === 0;
+    for (const path of [
+      "packages/loot-core/src/a.ts",
+      "packages/desktop-client/src/components/A.tsx",
+      "packages/sync-server/src/app.js",
+      "packages/desktop-client/a.jsx",
+      "packages/loot-core/bin/x.mjs",
+      "packages/sync-server/x.cjs",
+    ]) expect([path, allowed(path)]).toEqual([path, true]);
+    for (const path of [
+      "packages/loot-core/migrations/1632571489012_remove_cache.js",
+      "packages/sync-server/migrations/1694360000000-create-folders.js",
+      "packages/sync-server/src/migrations/deep/x.ts",
+      "packages/loot-core/src/a.sql",
+      "packages/desktop-client/src/style.css",
+      "packages/loot-core-extra/src/a.ts",
+      "packages/api/index.ts",
+      "Dockerfile",
+    ]) expect([path, allowed(path)]).toEqual([path, false]);
   });
 
   it("reads a file, and falls back to the defaults when there is none", () => {

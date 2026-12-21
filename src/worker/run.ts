@@ -14,7 +14,6 @@ import {
   runLogPath,
   sonarFixSteps,
   sonarSweepSteps,
-  sweepJob,
   type GatekeeperDeps,
 } from "../gatekeeper/sonar-fix.js";
 import { createGitHubClient, loadGitHubConfig, type GitHubClient, type HttpFetch } from "../github/client.js";
@@ -161,8 +160,10 @@ export async function runWorker(
     }
     const targets = args.sweep === undefined ? [] : sweepTargets(config, args.sweep);
     const firstSweeps: string[] = [];
+    // A failed sweep stays failed in the journal, so a restart must sweep under the next id instead.
+    const failedIds = queue.list().filter((item) => item.state === "failed" || item.state === "dead").map((item) => item.idempotencyKey);
     for (const repo of targets) {
-      const job = sweepJob(repo, budget.night);
+      const job = nextSweepJob(repo, budget.night, failedIds);
       if (submit(job, `sonar sweep of ${repo} for ${budget.night}`)) firstSweeps.push(job.step_id);
     }
     const submitSweeps = (): string[] =>

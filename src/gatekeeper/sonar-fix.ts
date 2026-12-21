@@ -17,6 +17,7 @@ import { selectModel } from "../jobs/tirion-job.js";
 import { StepParked, type SagaStep } from "../saga/saga.js";
 import { DEFAULT_POLL, nextDelay, type PrGateOptions, type SonarClient } from "../sonar/client.js";
 import { parseGate, parseIssue } from "../sonar/parse.js";
+import { filterIssues } from "../sonar/issue-filter.js";
 import { topIssues } from "../sonar/top-issues.js";
 import type { SonarIssue } from "../sonar/types.js";
 import { killRecordedGroup, pidFilePath } from "../tirion/process-group.js";
@@ -522,15 +523,16 @@ export function sonarSweepSteps(job: Job, deps: GatekeeperDeps): SagaStep[] {
     run: async () => {
       const snapshot = await deps.sonar().sweep(repo.sonarProjectKey);
       const attempted = deps.attempted?.() ?? new Set<string>();
-      const fresh = snapshot.issues.filter((issue) => !attempted.has(fixJobId(repo.name, issue.key)));
+      const { eligible, leftOut } = filterIssues(snapshot.issues, repo.issues);
+      const fresh = eligible.filter((issue) => !attempted.has(fixJobId(repo.name, issue.key)));
       const picked = topIssues({ issues: fresh }, deps.config.sonarFix.topIssues);
       let enqueued = 0;
       for (const issue of picked) if (!deps.enqueue(fixJob(repo.name, issue)).deduped) enqueued++;
       deps.log?.(
-        `sweep ${repo.name}: ${snapshot.issues.length} open issues, picked ${picked.length}, ` +
+        `sweep ${repo.name}: ${snapshot.issues.length} open issues${repo.issues === undefined ? "" : ` (${leftOut} left out by the issues filter)`}, picked ${picked.length}, ` +
           `enqueued ${enqueued} fix job(s) (${picked.length - enqueued} already queued)`,
       );
-      return { repo: repo.name, issues: snapshot.issues.length, picked: picked.map((i) => i.key), enqueued, deduped: picked.length - enqueued };
+      return { repo: repo.name, issues: snapshot.issues.length, left_out: leftOut, picked: picked.map((i) => i.key), enqueued, deduped: picked.length - enqueued };
     },
     compensate: () => undefined,
   };

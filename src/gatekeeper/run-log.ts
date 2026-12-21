@@ -179,7 +179,7 @@ const num = (value: JsonValue | undefined): number | null => (typeof value === "
 /** Result keys copied into an event's `data`: small facts the morning report reads. */
 const DATA_KEYS = [
   "repo", "rule", "message", "file", "issue", "pr_url", "rounds", "round", "fallback",
-  "issues", "picked", "enqueued", "passed", "no_change", "exit_code", "reused",
+  "issues", "left_out", "picked", "enqueued", "passed", "no_change", "exit_code", "reused",
 ] as const;
 
 /** The report-friendly part of a step result; failing gate conditions become `failing`, new issues a count. */

@@ -220,6 +220,38 @@ describe("sonar-fix job", () => {
   }, 30_000);
 });
 
+describe("the issues filter", () => {
+  it("is applied before the top N are picked, and logs how many it left out", async () => {
+    const dataDir = tempDir();
+    const at = (key: string, path: string) => ({ ...rawIssue(key, PROJECT, "BUG", "MAJOR", 1), component: `${PROJECT}:${path}` });
+    const issues = [at("A", "a/migrations/1.ts"), at("B", "b.css"), at("C", "src/z.ts")];
+    const fetch = fakeSonar({ projectKey: PROJECT, issues, gates: ["OK"], fork: "", branchOf: () => undefined }).fetch;
+    const config = parseNightshiftConfig({
+      repos: [{ name: "shop", fork: "acme/shop", sonarProjectKey: PROJECT, testCommand: "true", defaultBranch: "main", issues: { include: ["**/*.ts"], exclude: ["**/migrations/**"] } }],
+      sonar_fix: { top_issues: 1 },
+    });
+    const messages: string[] = [];
+    const queued: string[] = [];
+    const steps = sonarSweepSteps(sweepJob("shop", "2026-12-19"), {
+      config,
+      dataDir,
+      sonar: () => createSonarClient({ http: createSonarHttp({ baseUrl: "https://sonarcloud.io", token: "t", organization: "acme" }, fetch), organization: "acme" }),
+      github: () => createGitHubClient({ token: "gh" }),
+      githubToken: () => undefined,
+      budget: openTirionBudget({ maxRuns: 1, dir: join(dataDir, "budget"), now: Date.now() }),
+      enqueue: (job) => {
+        queued.push(job.step_id);
+        return { deduped: false };
+      },
+      log: (m) => void messages.push(m),
+    });
+    await steps[0]?.run({ stepId: "sweep", idempotencyKey: "k" });
+    expect(queued).toEqual(["sonar-fix:shop:C"]);
+    expect(messages).toEqual(["sweep shop: 3 open issues (2 left out by the issues filter), picked 1, enqueued 1 fix job(s) (0 already queued)"]);
+    expect(JSON.parse(readFileSync(runLogPath(dataDir), "utf8"))).toMatchObject({ data: { issues: 3, left_out: 2 } });
+  });
+});
+
 describe("a restart in the middle of a step", () => {
   const cases: [string, readonly ("OK" | "ERROR")[], number, string][] = [
     ["sweep", ["OK"], 2, "passed"],

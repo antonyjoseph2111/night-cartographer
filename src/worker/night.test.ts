@@ -158,6 +158,37 @@ describe("a night run", () => {
     expect(s.jobs("sonar-fix:")).toEqual([["sonar-fix:shop:LATE", "done"]]);
   }, 60_000);
 
+  it("failing sweeps never end the night, and a restart sweeps again under a new id", async () => {
+    const s = setup({ issues: [smell("A", 1)] });
+    s.gate.down = true;
+    let hung = false;
+    void s.run(2, START + 5 * MIN, () => void (hung = true));
+    await waitFor(() => hung, 20_000);
+    expect(s.jobs("sonar-sweep:")).toEqual([[`sonar-sweep:shop:${NIGHT}`, "failed"]]);
+
+    // the restart finds SonarQube still down: it keeps retrying every 15 minutes up to the deadline
+    await s.run(2);
+    const sweeps = s.jobs("sonar-sweep:");
+    expect(sweeps.length).toBeGreaterThanOrEqual(8);
+    expect(sweeps.every(([, state]) => state === "failed")).toBe(true);
+    expect(new Set(sweeps.map(([id]) => id)).size).toBe(sweeps.length);
+    expect(s.lines("night-end").map((l) => l.at)).toEqual([iso(START + 2 * HOUR)]);
+    expect(s.lines("worker-end")).toEqual([expect.objectContaining({ ok: true })]);
+  }, 60_000);
+
+  it("a restart after a failed first sweep sweeps at once when SonarQube is back", async () => {
+    const s = setup({ issues: [smell("A", 1)] });
+    s.gate.down = true;
+    let hung = false;
+    void s.run(2, START + 5 * MIN, () => void (hung = true));
+    await waitFor(() => hung, 20_000);
+    s.gate.down = false;
+    const restartedAt = s.clock.at;
+    await s.run(2);
+    expect(s.tirion.runs).toEqual([restartedAt]);
+    expect(s.jobs("sonar-sweep:")[1]).toEqual([`sonar-sweep:shop:${NIGHT}:2`, "done"]);
+  }, 60_000);
+
   it("a restart keeps the first deadline, night and budget, even past 12:00 UTC", async () => {
     const s = setup({ issues: [smell("A", 1)] });
     s.clock.at = START + 13 * HOUR; // 11:00 UTC: the window crosses into the next night's key
