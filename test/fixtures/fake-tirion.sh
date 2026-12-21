@@ -11,7 +11,8 @@
 #   limited  fail on a usage limit (exit 1, "usage limit" error, 429 on stderr). The reset time is
 #            FAKE_TIRION_RESET_AT when set, else none. Succeeds instead after FAKE_TIRION_LIMIT_TIMES
 #            limited runs (count in FAKE_TIRION_COUNTER), or when --build-base-model is
-#            FAKE_TIRION_OK_MODEL (a fallback model with quota left).
+#            FAKE_TIRION_OK_MODEL (a fallback model with quota left). FAKE_TIRION_ERROR, when set,
+#            replaces the error text.
 # FAKE_TIRION_ARGS, when set, receives the arguments one per line (FAKE_TIRION_ARGS_LOG appends them,
 # one run per line).
 set -u
@@ -53,8 +54,9 @@ case $mode in
   limited)
     resets=""
     if [[ -n "${FAKE_TIRION_RESET_AT:-}" ]]; then resets="; resets at ${FAKE_TIRION_RESET_AT}"; fi
+    error=${FAKE_TIRION_ERROR:-"You've hit your usage limit for ${model:-this model}${resets}"}
     echo "Error: provider answered 429 Too Many Requests" >&2
-    echo "{\"schema_version\":1,\"outcome\":{\"status\":\"failed\"},\"exit_code\":1,\"exit_classification\":\"failure\",\"session_id\":\"sess_limited\",\"error\":\"You've hit your usage limit for ${model:-this model}${resets}\"}"
+    echo "{\"schema_version\":1,\"outcome\":{\"status\":\"failed\"},\"exit_code\":1,\"exit_classification\":\"failure\",\"session_id\":\"sess_limited\",\"error\":\"${error}\"}"
     exit 1 ;;
   nochange)
     echo '{"schema_version":1,"outcome":{"status":"succeeded"},"exit_code":0,"exit_classification":"success","session_id":"sess_fake1234","final_text":"Nothing to change."}'

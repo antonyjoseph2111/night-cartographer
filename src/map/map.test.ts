@@ -128,6 +128,10 @@ describe("claims parsing and plain checks", () => {
       verdict: "refuted",
       reason: "packages/old.ts does not exist",
     });
+    expect(checkPlain(dir, { subject: "packages/cli//", property: "exists", value: "true", file: "README.md", line: 1, quote: "packages/cli" })).toEqual({
+      verdict: "verified",
+      reason: "packages/cli exists",
+    });
     expect(checkPlain(dir, { subject: "packages/*", property: "exists", value: "true", file: "README.md", line: 1, quote: "packages/*" }).verdict).toBe("unknown");
 
     expect(checkPlain(dir, { subject: ".#test", property: "script", value: "true", file: "README.md", line: 1, quote: "yarn test" })).toEqual({
@@ -564,6 +568,106 @@ repos:
         queue.close?.();
       }
     }
+  });
+
+  /** Runs one map job of `path` on a fake clock; `tirion` gets the worktree it was started in. */
+  async function runMapJob(tirion: (worktree: string, call: number) => ReturnType<typeof tirionOk>, path = "README.md") {
+    const remote = makeRemoteRepo({ "README.md": "# Hi\n", "src/a.ts": "export const a = 1;\n" });
+    const config = parseNightshiftYaml(`
+repos:
+  - name: shop
+    fork: acme/shop
+    sonarProjectKey: acme_shop
+    testCommand: "true"
+    defaultBranch: main
+    cloneUrl: ${remote.dir}
+    docs:
+      modules: [${path}]
+`);
+    const dataDir = tempDir();
+    const now = () => new Date(2026, 11, 21, 12, 11).getTime();
+    const queue = openJobQueue({ filePath: queuePath(dataDir), now });
+    const journal = new (await import("@future-agi/omega-core")).FileOmegaDurableTaskJournalStore(journalPath(dataDir));
+    const worktree = join(dataDir, "map", "shop");
+    let calls = 0;
+    try {
+      submitJob(queue, mapJob({ repo: "shop", kind: "module", path }, "2026-12-21"));
+      const outcome = await processNextJob({
+        queue,
+        journal,
+        workerId: "w",
+        now,
+        handlers: {
+          map: (job) =>
+            mapJobSteps(job, {
+              config,
+              dataDir,
+              now,
+              budget: () => openMapBudget({ repo: "shop", maxRuns: 5, dir: join(dataDir, "budget"), now: now() }),
+              githubToken: () => undefined,
+              tirionRunner: async (inv) => tirion(inv.args[inv.args.indexOf("--cd") + 1]!, ++calls),
+            }),
+        },
+      });
+      const git = (dir: string) => execFileSync(gitBin(), ["-C", dir, "rev-parse", "HEAD"], { encoding: "utf8" });
+      return { outcome, worktree, atStartCommit: git(worktree) === git(remote.dir), dataDir };
+    } finally {
+      queue.close?.();
+    }
+  }
+
+  const tirionError = (error: string) => ({ exitCode: 1, signal: null, stderr: "", stdout: JSON.stringify({ exit_code: 1, exit_classification: "failure", error }) });
+  const dirty = (worktree: string) => writeFileSync(join(worktree, "dirty.txt"), "oops");
+
+  it("parks a limited run until its reset time even when it changed the worktree", async () => {
+    const { outcome, worktree } = await runMapJob((cd) => {
+      dirty(cd);
+      return tirionError("usage limit: quota exhausted; resets in 3h 29m (2026-12-21 15:40)");
+    });
+    expect(outcome).toMatchObject({ kind: "held", until: new Date(2026, 11, 21, 15, 40).getTime(), reason: expect.stringContaining("usage limit on") });
+    expect(existsSync(join(worktree, "dirty.txt"))).toBe(false);
+  });
+
+  it("discards the answer of a successful run that committed a change, and restores the start commit", async () => {
+    const { outcome, worktree, atStartCommit } = await runMapJob((cd) => {
+      dirty(cd);
+      execFileSync(gitBin(), ["-C", cd, "add", "-A"]);
+      execFileSync(gitBin(), ["-C", cd, "-c", "user.email=test@example.com", "-c", "user.name=test", "commit", "-qm", "sneaky"]);
+      return tirionOk('{"claims":[]}');
+    });
+    expect(outcome).toMatchObject({ kind: "failed", error: expect.stringContaining("its answer was discarded") });
+    expect(existsSync(join(worktree, "dirty.txt"))).toBe(false);
+    expect(atStartCommit).toBe(true);
+  });
+
+  it("keeps the error of a failed run that changed the worktree, and mentions the change", async () => {
+    const { outcome, worktree } = await runMapJob((cd) => {
+      dirty(cd);
+      return tirionError("model refused");
+    });
+    expect(outcome).toMatchObject({ kind: "failed", error: expect.stringMatching(/model refused.*also changed the read-only worktree/) });
+    expect(existsSync(join(worktree, "dirty.txt"))).toBe(false);
+  });
+
+  it("keeps the error of a failed run that changed nothing as it is", async () => {
+    const { outcome } = await runMapJob(() => tirionError("model refused"));
+    expect(outcome).toMatchObject({ kind: "failed", error: expect.stringContaining("model refused") });
+    expect(outcome).toMatchObject({ error: expect.not.stringContaining("worktree") });
+  });
+
+  it("accepts a citation inside a module configured with a trailing slash", async () => {
+    const citation = { file: "src/a.ts", line: 1, quote: "export const a = 1;" };
+    const { outcome, dataDir } = await runMapJob(
+      (_cd, call) =>
+        tirionOk(
+          JSON.stringify(
+            call === 1 ? { claims: [{ subject: "a", property: "v", value: "1", ...citation }] } : { verdicts: [{ id: 1, verdict: "confirmed", ...citation }] },
+          ),
+        ),
+      "src//",
+    );
+    expect(outcome.kind).toBe("done");
+    expect(claimFacts(readRunLog(runLogPath(dataDir)).lines).verified).toBe(1);
   });
 
   it("never uses the paid fallback on usage limits, enforces map budget cap, and never stops fixes on map failure", async () => {

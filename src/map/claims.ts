@@ -1,5 +1,6 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, join, relative, resolve, sep } from "node:path";
+import { trimTrailingSlashes } from "../sonar/strings.js";
 
 /** A claim as the Mapper states it. Nothing else the model says is kept. */
 export interface Claim {
@@ -163,7 +164,7 @@ function declaredVersion(root: string, dir: string, name: string): (Citation & {
 }
 
 function checkPath(root: string, claim: Claim): PlainCheck {
-  const path = claim.subject.replace(/\/+$/, "");
+  const path = trimTrailingSlashes(claim.subject);
   if (path.includes("*")) return unknown("a path pattern cannot be checked");
   if (!claim.quote.includes(basename(path))) return unknown("the quote does not name the path");
   const exists = inside(root, path) !== undefined;

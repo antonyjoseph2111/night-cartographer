@@ -92,6 +92,7 @@ const UNIT_MS: Readonly<Record<string, number>> = {
   s: 1000, sec: 1000, secs: 1000, second: 1000, seconds: 1000,
   m: 60_000, min: 60_000, mins: 60_000, minute: 60_000, minutes: 60_000,
   h: 3_600_000, hr: 3_600_000, hrs: 3_600_000, hour: 3_600_000, hours: 3_600_000,
+  d: 86_400_000, day: 86_400_000, days: 86_400_000,
 };
 
 const TRAILING_PUNCTUATION = ".,;:)]}\"'";
@@ -104,13 +105,20 @@ function stripPunctuation(token: string): string {
   return token.slice(start, end);
 }
 
-/** `30`, `30s`, `15m`, `2h`, `1.5h` plus an optional unit in the next token → milliseconds. */
-function durationMs(token: string, nextToken: string | undefined): number | undefined {
+/** The positive number `token` starts with, and what is attached to it. */
+function splitAmount(token: string): { amount: number; attached: string } | undefined {
   let split = 0;
   while (split < token.length && (DIGITS.includes(token[split] as string) || token[split] === ".")) split++;
   const amount = Number(token.slice(0, split));
   if (split === 0 || !Number.isFinite(amount) || amount <= 0) return undefined;
-  const attached = token.slice(split);
+  return { amount, attached: token.slice(split) };
+}
+
+/** `30`, `30s`, `15m`, `2h`, `1.5h` plus an optional unit in the next token → milliseconds. */
+function durationMs(token: string, nextToken: string | undefined): number | undefined {
+  const part = splitAmount(token);
+  if (part === undefined) return undefined;
+  const { amount, attached } = part;
   const unit = attached !== "" ? attached : nextToken;
   const factor = unit === undefined ? undefined : UNIT_MS[unit];
   if (factor !== undefined) return amount * factor;
@@ -118,28 +126,63 @@ function durationMs(token: string, nextToken: string | undefined): number | unde
   return attached === "" ? amount * 1000 : undefined;
 }
 
+/** A span of one or more parts with units, "3h 29m" or "2 hours 5 minutes", from `tokens[from]`. */
+function spanAt(tokens: readonly string[], from: number): { ms: number; end: number } | undefined {
+  let ms = 0;
+  let end = from;
+  for (;;) {
+    const part = splitAmount(tokens[end] ?? "");
+    const factor = part === undefined ? undefined : UNIT_MS[part.attached || (tokens[end + 1] ?? "")];
+    if (part === undefined || factor === undefined) break;
+    ms += part.amount * factor;
+    end += part.attached === "" ? 2 : 1;
+  }
+  return ms > 0 ? { ms, end } : undefined;
+}
+
+const DATE = /^\d{4}-\d{2}-\d{2}$/;
+const TIME = /^\d{2}:\d{2}(?::\d{2})?$/;
+
+/** Epoch ms of a date and a time of day in this machine's time zone. */
+function localDateTime(date = "", time = ""): number | undefined {
+  return DATE.test(date) && TIME.test(time) ? toEpochMs(`${date}t${time}`.toUpperCase()) : undefined;
+}
+
 /**
- * A reset instant from free text: "resets at 2026-12-20T05:00:00Z", "try again in 30 minutes",
- * "retry after 120s", "Retry-After: 120".
+ * The reset after "resets in", as in "3h 29m (2026-12-21 15:40)": the local date and time when one
+ * follows and is ahead, else the span from now.
+ */
+function resetsIn(tokens: readonly string[], from: number, now: number): number | undefined {
+  const span = spanAt(tokens, from);
+  if (span === undefined) return undefined;
+  const at = localDateTime(tokens[span.end], tokens[span.end + 1]);
+  return at !== undefined && at > now ? at : now + span.ms;
+}
+
+/** The reset instant announced by the words at `tokens[i]`, if they announce one. */
+function resetPhraseAt(tokens: readonly string[], original: readonly string[], i: number, now: number): number | undefined {
+  const token = tokens[i];
+  const next = tokens[i + 1];
+  if (token === "resets" || token === "reset") {
+    if (next === "at" || next === "on") return toEpochMs(original[i + 2]);
+    return next === "in" ? resetsIn(tokens, i + 2, now) : undefined;
+  }
+  let ms: number | undefined;
+  if ((token === "again" || token === "retry") && (next === "in" || next === "after")) ms = durationMs(tokens[i + 2] ?? "", tokens[i + 3]);
+  else if (token === "retry-after") ms = durationMs(next ?? "", undefined);
+  return ms === undefined ? undefined : now + ms;
+}
+
+/**
+ * A reset instant from free text: "resets at 2026-12-20T05:00:00Z", "resets in 3h 29m (2026-12-21
+ * 15:40)", "try again in 30 minutes", "retry after 120s", "Retry-After: 120".
  */
 export function resetFromText(text: string, now: number): number | undefined {
   const tokens = text.toLowerCase().split(/\s+/).map((t) => stripPunctuation(t)).filter((t) => t !== "");
   const original = text.split(/\s+/).map((t) => stripPunctuation(t)).filter((t) => t !== "");
   for (let i = 0; i < tokens.length; i++) {
-    const token = tokens[i] as string;
-    const next = tokens[i + 1];
-    if ((token === "resets" || token === "reset") && (next === "at" || next === "on")) {
-      const at = toEpochMs(original[i + 2]);
-      if (at !== undefined) return at;
-    }
-    if ((token === "again" || token === "retry") && (next === "in" || next === "after")) {
-      const ms = durationMs(tokens[i + 2] ?? "", tokens[i + 3]);
-      if (ms !== undefined) return now + ms;
-    }
-    if (token === "retry-after") {
-      const ms = durationMs(next ?? "", undefined);
-      if (ms !== undefined) return now + ms;
-    }
+    const at = resetPhraseAt(tokens, original, i, now);
+    if (at !== undefined) return at;
   }
   return undefined;
 }

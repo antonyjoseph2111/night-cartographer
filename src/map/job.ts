@@ -8,6 +8,7 @@ import { readRunLog, withRunLog, type RunLogLine } from "../gatekeeper/run-log.j
 import { runLogPath, safeId } from "../gatekeeper/sonar-fix.js";
 import type { Job } from "../jobs/job.js";
 import { StepParked, type SagaStep, type StepContext } from "../saga/saga.js";
+import { trimTrailingSlashes } from "../sonar/strings.js";
 import type { TirionRunner } from "../tirion/runner.js";
 import { TirionLimited, tirionStep } from "../tirion/step.js";
 import { isFixJob, selectNight } from "../report/facts.js";
@@ -92,6 +93,22 @@ async function restore(worktree: string, ref: string): Promise<void> {
   await git(worktree, ["clean", "-fdxq"]);
 }
 
+/**
+ * What a failed read-only run throws: a usage limit parks the job until it resets, and any other
+ * error stays, with a note when the run also changed the worktree.
+ */
+function askFailure(error: unknown, run: { stepId: string; agent: string; model: string; changed: boolean }): unknown {
+  if (error instanceof TirionLimited) {
+    return Object.assign(
+      new StepParked(`${run.stepId}: usage limit on ${run.model}: ${error.reason}`, error.resumeAt, "usage limit; no paid fallback for map jobs", false),
+      error.model === undefined ? {} : { model: error.model },
+    );
+  }
+  if (!run.changed) return error;
+  const message = error instanceof Error ? error.message : String(error);
+  return new Error(`${message}; the ${run.agent} also changed the read-only worktree, which was restored`, { cause: error });
+}
+
 const obj = (value: JsonValue | undefined): JsonObject => (typeof value === "object" && value !== null && !Array.isArray(value) ? value : {});
 
 /**
@@ -143,21 +160,22 @@ export function mapJobSteps(job: Job, deps: MapDeps): SagaStep[] {
       ...(deps.sleep === undefined ? {} : { sleep: deps.sleep }),
     });
     const before = await snapshot(worktree);
-    let result: JsonValue;
+    // the error is held, not thrown: the worktree is checked and restored before the run's outcome counts
+    let result: JsonValue = null;
+    let failure: { readonly error: unknown } | undefined;
     try {
       result = await step.run(context);
     } catch (error) {
-      if (!(error instanceof TirionLimited)) throw error;
-      throw Object.assign(
-        new StepParked(`${context.stepId}: usage limit on ${describeModel(model)}: ${error.reason}`, error.resumeAt, "usage limit; no paid fallback for map jobs", false),
-        error.model === undefined ? {} : { model: error.model },
-      );
-    } finally {
-      if ((await snapshot(worktree)) !== before) {
-        await restore(worktree, "HEAD");
-        throw new Error(`${context.stepId}: the ${agent} changed the read-only worktree; its answer was discarded`);
-      }
+      failure = { error };
     }
+    const changed = (await snapshot(worktree)) !== before;
+    if (changed) {
+      // back to the commit the run started from, in case it committed
+      await restore(worktree, before.split("\n", 1)[0] as string);
+      log(`job ${job.step_id}: the ${agent} changed the read-only worktree; restored it`);
+    }
+    if (failure !== undefined) throw askFailure(failure.error, { stepId: context.stepId, agent, model: describeModel(model), changed });
+    if (changed) throw new Error(`${context.stepId}: the ${agent} changed the read-only worktree; its answer was discarded`);
     rmSync(taken, { force: true });
     const text = obj(result)["final_text"];
     return typeof text === "string" ? text : null;
@@ -203,7 +221,7 @@ export function mapJobSteps(job: Job, deps: MapDeps): SagaStep[] {
       const open: { claim: Claim; index: number }[] = [];
       for (const claim of candidates) {
         const base = { ...claim, source: kind, target: path, status: "unverified" as const, cited: false, refuted: false };
-        const outside = claim.file !== path && !claim.file.startsWith(`${path.replace(/\/+$/, "")}/`);
+        const outside = claim.file !== path && !claim.file.startsWith(`${trimTrailingSlashes(path)}/`);
         const problem = outside ? `cites ${claim.file}, outside ${path}` : citationProblem(worktree, claim);
         if (problem !== undefined) checked.push({ ...base, reason: problem });
         else if (PLAIN_PROPERTIES.includes(claim.property)) {
