@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { detectLimit, mentions429, mentionsLimit, resetFromJson, resetFromText, toEpochMs } from "./limits.js";
 
 const NOW = Date.parse("2026-12-20T03:00:00Z");
@@ -72,6 +72,41 @@ describe("mentions", () => {
     expect(mentionsLimit("RESOURCE_EXHAUSTED")).toBe(true);
     expect(mentionsLimit("Too Many Requests")).toBe(true);
     expect(mentionsLimit("unlimited success")).toBe(false);
+  });
+});
+
+describe("a reset given as a span and a local time", () => {
+  const MESSAGE = "usage limit: quota exhausted; resets in 3h 29m (2026-12-21 15:40)";
+  // Local times, so these hold in any time zone
+  const sent = new Date(2026, 11, 21, 12, 11).getTime();
+  const reset = new Date(2026, 11, 21, 15, 40).getTime();
+
+  afterEach(() => void vi.unstubAllEnvs());
+
+  it("takes the reset time from Tirion's message", () => {
+    expect(detectLimit({ exitCode: 1, json: { error: MESSAGE }, stderr: "" }, sent)).toEqual({ reason: MESSAGE, resetAt: reset });
+    expect(detectLimit({ exitCode: 1, json: undefined, stderr: MESSAGE }, sent)?.resetAt).toBe(reset);
+  });
+
+  it("reads the date and time in the machine's time zone", () => {
+    vi.stubEnv("TZ", "Asia/Kolkata");
+    expect(resetFromText(MESSAGE, Date.parse("2026-12-21T06:41:00Z"))).toBe(Date.parse("2026-12-21T10:10:00Z"));
+  });
+
+  it("falls back to the span without a date and time that is ahead", () => {
+    const span = (3 * 60 + 29) * MIN;
+    expect(resetFromText("usage limit; resets in 3h 29m", sent)).toBe(sent + span);
+    expect(resetFromText("resets in 3h 29m (2026-12-20 15:40)", sent)).toBe(sent + span);
+    expect(resetFromText("resets in 3h 29m (2026-13-45 15:40)", sent)).toBe(sent + span);
+    expect(resetFromText("resets in 3h 29m (tomorrow afternoon)", sent)).toBe(sent + span);
+    expect(resetFromText("limit reset in 2 hours, 5 minutes.", sent)).toBe(sent + 125 * MIN);
+    expect(resetFromText("resets in 1d 2h", sent)).toBe(sent + 26 * 60 * MIN);
+  });
+
+  it("gives up on a span with no unit", () => {
+    expect(resetFromText("resets in 5", sent)).toBeUndefined();
+    expect(resetFromText("resets in a while (2026-12-21 15:40)", sent)).toBeUndefined();
+    expect(resetFromText("resets in", sent)).toBeUndefined();
   });
 });
 

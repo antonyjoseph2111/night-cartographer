@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { splitPropertyLine, trimLeadingSlashes, trimTrailingSlashes } from "./strings.js";
+import { dropLinkTargets, splitPropertyLine, trimLeadingSlashes, trimTrailingSlashes } from "./strings.js";
 
 // The regexes these helpers replaced, kept here only as the behaviour reference on short inputs.
 const OLD_TRAILING = /\/+$/;
@@ -16,6 +16,24 @@ describe("slash trimming matches the old regexes", () => {
   it.each(samples)("%j", (s) => {
     expect(trimTrailingSlashes(s)).toBe(s.replace(OLD_TRAILING, ""));
     expect(trimLeadingSlashes(s)).toBe(s.replace(OLD_LEADING, ""));
+  });
+});
+
+describe("dropLinkTargets", () => {
+  it.each([
+    ["see [a.js](https://h/a.js#L4) and [b](b.md).", "see a.js and b."],
+    ["no links [here] (or here)", "no links [here] (or here)"],
+    ["an open [link](never closes", "an open [link](never closes"],
+    ["stray ](x) then [y](z)", "stray ](x) then y"],
+  ])("%j", (line, text) => {
+    expect(dropLinkTargets(line)).toBe(text);
+  });
+
+  it("finishes fast on long adversarial input", () => {
+    const started = performance.now();
+    dropLinkTargets(`${"[".repeat(100_000)}${"](".repeat(100_000)}`);
+    dropLinkTargets(`${"](".repeat(100_000)})`);
+    expect(performance.now() - started).toBeLessThan(500);
   });
 });
 

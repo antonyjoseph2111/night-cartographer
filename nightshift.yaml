@@ -5,7 +5,7 @@
 models:
   fixer: { profile: claude-plan, model: claude-sonnet-5-5 }
   mapper: { profile: claude-plan, model: claude-haiku-5-5 }
-  verifier: { profile: claude-plan, model: claude-haiku-5-5 }
+  verifier: { profile: claude-plan, model: claude-sonnet-5-5 }
   reporter: { profile: claude-plan, model: claude-haiku-5-5 }
   # Used for a job that has waited on a usage limit longer than limits.max_wait_minutes.
   fallback: { profile: google, model: gemini-3.8-flash }
@@ -43,6 +43,22 @@ repos:
     testTimeoutMinutes: 15
     gateTimeoutMinutes: 30
     maxInFlightPrs: 4
+    # Docs and modules the Mapper and Verifier check against the code (read-only).
+    docs:
+      files:
+        - AGENTS.md
+        - packages/docs/docs/contributing/index.md
+        - packages/docs/docs/config/index.md
+      modules:
+        - packages/loot-core/src/server/api.ts
+        - packages/loot-core/src/server/aql/compiler.ts
+        - packages/loot-core/src/server/budget/actions.ts
+        - packages/loot-core/src/server/schedules/app.ts
+        - packages/sync-server/src/load-config.ts
+        - packages/sync-server/src/app-sync.ts
+    # Mapper and Verifier runs per night, counted apart from fixes. Never on models.fallback.
+    budget:
+      max_map_runs_per_night: 20
     issues:
       include:
         - "packages/{loot-core,desktop-client,sync-server}/**/*.{ts,tsx,js,jsx,mjs,cjs}"

@@ -100,6 +100,8 @@ export interface TirionArgsInput {
   readonly providerProfile: string;
   readonly baseModel: string;
   readonly resumeSessionId?: string;
+  /** `ask` is Tirion's read-only mode. */
+  readonly mode?: "ask";
 }
 
 export const TIRION_DEFAULTS = {
@@ -132,6 +134,7 @@ export function buildTirionArgs(input: TirionArgsInput): string[] {
     "--build-base-model",
     input.baseModel,
     "--in-process",
+    ...(input.mode === undefined ? [] : ["--mode", input.mode]),
   ];
 }
 

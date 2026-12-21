@@ -109,6 +109,16 @@ describe("tirion job on a usage limit", () => {
     );
   });
 
+  it("keeps the 45 minute fallback rule for a reset given as a span and a local time", async () => {
+    vi.stubEnv("FAKE_TIRION_ERROR", "usage limit: quota exhausted; resets in 3h 29m (2026-12-21 15:40)");
+    const { deps } = setup("limited");
+    expect(await processNextJob(deps)).toMatchObject({
+      kind: "limited",
+      until: START + 45 * MIN,
+      why: "max limit wait ends then; runs on the fallback model",
+    });
+  });
+
   it("keeps waiting on the configured model while under the max wait", async () => {
     const config = parseNightshiftConfig({ limits: { max_wait_minutes: 60, default_wait_minutes: 20 } });
     const { deps, models, advance } = setup("limited", config);

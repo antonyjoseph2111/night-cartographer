@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { describeModel, type ModelChoice } from "../config/nightshift.js";
 import { readRunLog } from "../gatekeeper/run-log.js";
 import { runLogPath } from "../gatekeeper/sonar-fix.js";
+import { onboardingMarkdown } from "../map/facts.js";
 import { pidFilePath } from "../tirion/process-group.js";
 import { TIRION_DEFAULTS, buildTirionArgs, decideTirionOutcome } from "../tirion/result.js";
 import type { TirionRunner } from "../tirion/runner.js";
@@ -13,6 +14,7 @@ import { renderReport, type MorningReport } from "./render.js";
 
 export const reportPath = (dataDir: string, date: string): string => join(dataDir, "reports", `morning-${date}.md`);
 export const reportJsonPath = (dataDir: string, date: string): string => join(dataDir, "reports", `morning-${date}.json`);
+export const onboardingPath = (dataDir: string): string => join(dataDir, "reports", "onboarding.md");
 
 /** Discord refuses messages longer than this. */
 export const DISCORD_LIMIT = 2000;
@@ -78,6 +80,14 @@ export function openerFacts(facts: NightFacts): Record<string, number | string> 
     restarts: facts.restarts.length,
     ...(tried.some((j) => j.decision !== undefined) ? { left_for_a_human: tried.filter((j) => j.decision !== undefined).length } : {}),
     usage_limit_waits: facts.limits.length,
+    ...(facts.claims.checked > 0
+      ? {
+          claims_checked: facts.claims.checked,
+          claims_verified: facts.claims.verified,
+          claims_unverified: facts.claims.unverified.length,
+          contradictions: facts.claims.contradictions.length,
+        }
+      : {}),
     ending: facts.ending,
   };
 }
@@ -144,6 +154,7 @@ export interface GeneratedReport extends MorningReport {
   readonly json: MorningReportJson;
   readonly path: string;
   readonly jsonPath: string;
+  readonly onboardingPath: string;
   readonly posted: boolean;
 }
 
@@ -162,10 +173,12 @@ export async function generateReport(options: GenerateOptions): Promise<Generate
   });
   const path = reportPath(options.dataDir, report.date);
   const jsonPath = reportJsonPath(options.dataDir, report.date);
+  const onboardPath = onboardingPath(options.dataDir);
   mkdirSync(join(options.dataDir, "reports"), { recursive: true });
   writeFileSync(path, report.markdown);
   writeFileSync(jsonPath, `${JSON.stringify(json, null, 2)}\n`);
-  log(`morning report written to ${path} and ${jsonPath}`);
+  writeFileSync(onboardPath, onboardingMarkdown(facts.claims));
+  log(`morning report written to ${path}, ${jsonPath}, and ${onboardPath}`);
   let posted = false;
   if (options.discordWebhookUrl) {
     try {
@@ -176,5 +189,5 @@ export async function generateReport(options: GenerateOptions): Promise<Generate
       log(error instanceof Error ? error.message : String(error));
     }
   }
-  return { ...report, facts, json, path, jsonPath, posted };
+  return { ...report, facts, json, path, jsonPath, onboardingPath: onboardPath, posted };
 }

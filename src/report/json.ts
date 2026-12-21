@@ -1,3 +1,5 @@
+import type { CheckedClaim } from "../map/claims.js";
+import type { ClaimFacts, RepoContradiction, WrongClaim } from "../map/facts.js";
 import type { FixJob, GateRound, Hold, LimitWait, NightFacts, OtherJob, Restart, Sweep, Fallback } from "./facts.js";
 
 /** Stable schema identifier for `<data>/reports/morning-<date>.json`. */
@@ -27,6 +29,7 @@ export interface MorningReportFixJobJson {
   readonly rejection: readonly string[] | null;
   readonly decision: { readonly reason: string; readonly options: readonly string[] } | null;
   readonly gates: readonly MorningReportGateJson[];
+  readonly gateStory: string | null;
   readonly error: string | null;
   readonly waiting: {
     readonly kind: "limited" | "held";
@@ -110,6 +113,46 @@ export interface MorningReportOtherJobJson {
   readonly error: string | null;
 }
 
+export interface MorningReportClaimJson {
+  readonly target: string;
+  readonly source: "doc" | "module" | "code";
+  readonly subject: string;
+  readonly property: string;
+  readonly value: string;
+  readonly file: string;
+  readonly line: number;
+  readonly quote: string;
+  readonly status: "verified" | "unverified";
+  readonly cited: boolean;
+  readonly refuted: boolean;
+  readonly reason: string;
+  readonly evidence: string | null;
+}
+
+export interface MorningReportContradictionJson {
+  readonly repo: string;
+  readonly subject: string;
+  readonly property: string;
+  readonly a: MorningReportClaimJson;
+  readonly b: MorningReportClaimJson;
+}
+
+export interface MorningReportWrongClaimJson {
+  readonly repo: string;
+  readonly was: MorningReportClaimJson;
+  readonly now: MorningReportClaimJson;
+}
+
+export interface MorningReportClaimsJson {
+  readonly checked: number;
+  readonly verified: number;
+  readonly unverifiedCount: number;
+  readonly unverified: readonly MorningReportClaimJson[];
+  readonly contradictions: readonly MorningReportContradictionJson[];
+  readonly brokenLinks: readonly { readonly repo: string; readonly file: string; readonly line: number; readonly link: string; readonly path: string; readonly found: string | null }[];
+  readonly wrong: readonly MorningReportWrongClaimJson[];
+}
+
 export interface MorningReportFactsJson {
   readonly night: string | null;
   readonly start: number | null;
@@ -131,6 +174,7 @@ export interface MorningReportFactsJson {
   readonly fallbacks: readonly MorningReportFallbackJson[];
   readonly holds: readonly MorningReportHoldJson[];
   readonly otherJobs: readonly MorningReportOtherJobJson[];
+  readonly claims: MorningReportClaimsJson;
   readonly lines: number;
   readonly unreadable: number;
 }
@@ -177,6 +221,7 @@ function serializeFixJob(job: FixJob): MorningReportFixJobJson {
     rejection: job.rejection === undefined ? null : [...job.rejection],
     decision: job.decision === undefined ? null : { reason: job.decision.reason, options: [...job.decision.options] },
     gates: job.gates.map(serializeGate),
+    gateStory: strOrNull(job.gateStory),
     error: strOrNull(job.error),
     waiting:
       job.waiting === undefined
@@ -273,6 +318,44 @@ function serializeOtherJob(job: OtherJob): MorningReportOtherJobJson {
   };
 }
 
+function serializeClaim(claim: CheckedClaim): MorningReportClaimJson {
+  return {
+    target: claim.target,
+    source: claim.source,
+    subject: claim.subject,
+    property: claim.property,
+    value: claim.value,
+    file: claim.file,
+    line: claim.line,
+    quote: claim.quote,
+    status: claim.status,
+    cited: claim.cited,
+    refuted: claim.refuted,
+    reason: claim.reason,
+    evidence: strOrNull(claim.evidence),
+  };
+}
+
+function serializeContradiction(c: RepoContradiction): MorningReportContradictionJson {
+  return { repo: c.repo, subject: c.subject, property: c.property, a: serializeClaim(c.a), b: serializeClaim(c.b) };
+}
+
+function serializeWrongClaim(w: WrongClaim): MorningReportWrongClaimJson {
+  return { repo: w.repo, was: serializeClaim(w.was), now: serializeClaim(w.now) };
+}
+
+function serializeClaims(claims: ClaimFacts): MorningReportClaimsJson {
+  return {
+    checked: claims.checked,
+    verified: claims.verified,
+    unverifiedCount: claims.unverified.length,
+    unverified: claims.unverified.map(serializeClaim),
+    contradictions: claims.contradictions.map(serializeContradiction),
+    brokenLinks: claims.brokenLinks.map(({ repo, file, line, link, path, found }) => ({ repo, file, line, link, path, found: strOrNull(found) })),
+    wrong: claims.wrong.map(serializeWrongClaim),
+  };
+}
+
 export interface MorningReportJsonOptions {
   readonly date: string;
   readonly timeZone: string;
@@ -309,6 +392,7 @@ export function toMorningReportJson(facts: NightFacts, options: MorningReportJso
       fallbacks: facts.fallbacks.map(serializeFallback),
       holds: facts.holds.map(serializeHold),
       otherJobs: facts.otherJobs.map(serializeOtherJob),
+      claims: serializeClaims(facts.claims),
       lines: facts.lines,
       unreadable: facts.unreadable,
     },
