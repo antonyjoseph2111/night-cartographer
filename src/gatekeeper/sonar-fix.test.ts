@@ -677,6 +677,8 @@ describe("monorepo gatekeeper features", () => {
 
     expect(maxObservedInFlight).toBe(2);
     expect(outcomes.filter((o) => o.kind === "done")).toHaveLength(5);
+    // every PR waited for its gate, and none of that is reported as undone
+    expect(outcomes.flatMap((o) => (o.kind === "done" ? o.compensated : []))).toEqual([]);
     expect(outcomes.some((o) => o.kind === "waiting")).toBe(true);
     expect(outcomes.some((o) => o.kind === "held" && o.reason.includes("in-flight PR cap reached (2/2"))).toBe(true);
     expect(github.prs).toHaveLength(4);

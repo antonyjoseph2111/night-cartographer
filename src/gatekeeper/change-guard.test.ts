@@ -56,10 +56,26 @@ describe("protected paths", () => {
 });
 
 describe("suppressions", () => {
-  it.each(["// NOSONAR", "/* eslint-disable */", "// eslint-disable-next-line no-x", "// @ts-ignore", "// @ts-nocheck"])("rejects a new %s", async (comment) => {
-    const [reason, ...rest] = await check({ "src/a.ts": "one\ntwo\n" }, { "src/a.ts": `one\n${comment}\ntwo\n` });
-    expect(reason).toMatch(/^src\/a\.ts:2: adds the suppression (NOSONAR|eslint-disable|@ts-)/);
-    expect(rest).toEqual([]);
+  it.each([
+    ["// NOSONAR", "NOSONAR"],
+    ["/* eslint-disable */", "eslint-disable"],
+    ["// eslint-disable-next-line no-x", "eslint-disable-next-line"],
+    ["/* oxlint-disable */", "oxlint-disable"],
+    ["// oxlint-disable-next-line no-x", "oxlint-disable-next-line"],
+    ["run(); // oxlint-disable-line", "oxlint-disable-line"],
+    ["// biome-ignore lint/x: why", "biome-ignore"],
+    ["// biome-ignore-all lint/x: why", "biome-ignore-all"],
+    ["// @ts-ignore", "@ts-ignore"],
+    ["// @ts-nocheck", "@ts-nocheck"],
+    ["// @ts-expect-error", "@ts-expect-error"],
+  ])("rejects a new %s", async (comment, name) => {
+    expect(await check({ "src/a.ts": "one\ntwo\n" }, { "src/a.ts": `one\n${comment}\ntwo\n` })).toEqual([`src/a.ts:2: adds the suppression ${name}`]);
+  });
+
+  it.each(["src/a.test.ts", "src/a.spec.tsx", "packages/x/__tests__/a.ts", "e2e/a.ts"])("allows @ts-expect-error, and only that, in the test file %s", async (path) => {
+    expect(await check({}, { [path]: "// @ts-expect-error bad input\n" })).toEqual([]);
+    expect(await check({}, { [path]: "// @ts-expect-error bad input, NOSONAR\n" })).toEqual([`${path}:1: adds the suppression NOSONAR`]);
+    expect(await check({}, { [path]: "// @ts-ignore\n" })).toEqual([`${path}:1: adds the suppression @ts-ignore`]);
   });
 
   it("allows removing, editing around and moving one that was there, but not adding a second", async () => {

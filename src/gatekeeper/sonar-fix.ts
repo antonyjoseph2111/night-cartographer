@@ -44,6 +44,7 @@ import {
   type GitContext,
 } from "./git.js";
 import { openInFlightTracker, type InFlightPrTracker } from "./in-flight.js";
+import { parseNeedsHuman, type HumanDecision } from "./needs-human.js";
 import { fixPrompt, repairPrompt, type RepairFeedback } from "./prompt.js";
 import { latest, withRunLog } from "./run-log.js";
 
@@ -127,6 +128,8 @@ export type RoundVerdict =
   | { readonly kind: "skipped" }
   | { readonly kind: "passed" }
   | { readonly kind: "timeout" }
+  /** The fixer changed nothing on purpose; no repair round follows. */
+  | ({ readonly kind: "needs_human" } & HumanDecision)
   | { readonly kind: "failed"; readonly feedback: RepairFeedback };
 
 const strings = (value: JsonValue | undefined): string[] => (Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : []);
@@ -134,9 +137,12 @@ const strings = (value: JsonValue | undefined): string[] => (Array.isArray(value
 /** How round `round` ended, from the journaled results of its fix, test and gate steps. */
 export function roundVerdict(prior: Prior, round: number, testCommand: string): RoundVerdict {
   if (skipped(prior[`fix-${round}`])) return { kind: "skipped" };
+  const asked = obj(obj(prior[`fix-${round}`])["needs_human"]);
+  if (typeof asked["reason"] === "string") return { kind: "needs_human", reason: asked["reason"], options: strings(asked["options"]) };
   const test = obj(prior[`test-${round}`]);
   const reasons = strings(test["rejected"]);
   if (reasons.length > 0) return { kind: "failed", feedback: { kind: "rejected", reasons, base: typeof test["base"] === "string" ? test["base"] : "" } };
+  if (typeof test["needs_human_error"] === "string") return { kind: "failed", feedback: { kind: "bad_needs_human", problem: test["needs_human_error"] } };
   if (test["no_change"] === true) return { kind: "failed", feedback: { kind: "no_change" } };
   if (test["passed"] !== true) {
     const exitCode = typeof test["exit_code"] === "number" ? test["exit_code"] : -1;
@@ -168,7 +174,7 @@ export function finalRejection(prior: Prior, last: number, testCommand: string):
     const verdict = roundVerdict(prior, round, testCommand);
     if (verdict.kind !== "failed") return [];
     if (verdict.feedback.kind === "rejected") return verdict.feedback.reasons;
-    if (verdict.feedback.kind !== "no_change") return [];
+    if (verdict.feedback.kind !== "no_change" && verdict.feedback.kind !== "bad_needs_human") return [];
   }
   return [];
 }
@@ -199,6 +205,9 @@ function prBody(issue: SonarIssue): string {
 
 /** Why the last round of a job with an open PR failed, as comment lines. */
 function closingReason(verdict: RoundVerdict): string[] {
+  if (verdict.kind === "needs_human") {
+    return [`the fixer asked for a human decision instead of repairing it: ${verdict.reason}`, "", "Options:", ...verdict.options.map((option) => `- ${option}`)];
+  }
   const feedback = verdict.kind === "failed" ? verdict.feedback : undefined;
   if (feedback?.kind === "rejected") {
     return ["the last repair was rejected before it was pushed, after the quality gate had failed:", "", ...feedback.reasons.map((reason) => `- ${reason}`)];
@@ -219,7 +228,7 @@ function closingComment(rounds: number, verdict: RoundVerdict): string {
   const why = closingReason(verdict);
   return [
     REJECTED_MARKER,
-    `Closing: rejected by the quality gate. After ${rounds} repair round${rounds === 1 ? "" : "s"}, ${why[0]}`,
+    `Closing: ${verdict.kind === "needs_human" ? "this needs a human decision" : "rejected by the quality gate"}. After ${rounds} repair round${rounds === 1 ? "" : "s"}, ${why[0]}`,
     ...why.slice(1),
     "",
     "The branch is kept for review.",
@@ -352,6 +361,14 @@ export function sonarFixSteps(job: Job, context: JobContext, deps: GatekeeperDep
         ...(deps.sleep === undefined ? {} : { sleep: deps.sleep }),
       });
       const result = obj(await tirion.run({ stepId, idempotencyKey, priorResults }));
+      const reply = parseNeedsHuman(typeof result["final_text"] === "string" ? result["final_text"] : undefined);
+      if (reply.kind === "asked") {
+        // Nothing is committed: whatever it may have touched is never pushed.
+        rmSync(budgetFile, { force: true });
+        rmSync(fallbackBudgetFile, { force: true });
+        log(`job ${job.step_id} ${stepId}: needs a human: ${reply.reason}`);
+        return { ...result, round, model: describeModel(choice), fallback, needs_human: { reason: reply.reason, options: [...reply.options] } };
+      }
       const message = `Fix ${issue.rule} at ${issue.path ?? issue.component} (${issue.key})`;
       const committed = await commitAll(worktree, message);
       const changed = committed || (await headSha(worktree)) !== base;
@@ -372,14 +389,19 @@ export function sonarFixSteps(job: Job, context: JobContext, deps: GatekeeperDep
         fallback,
         changed,
         sha,
+        ...(reply.kind === "malformed" ? { needs_human_error: reply.problem } : {}),
         ...(omegaSession === undefined ? {} : { omega_session_id: omegaSession }),
       };
     },
-    compensate: async ({ idempotencyKey }) => {
+    compensate: async ({ idempotencyKey, afterWait }) => {
       const killed = killRecordedGroup(pidFilePath(stateDir, idempotencyKey));
       const baseFile = stateFile(idempotencyKey, "base");
       if (existsSync(baseFile)) await resetTo(worktree, readFileSync(baseFile, "utf8").trim());
-      log(`job ${job.step_id} fix-${round}: compensated (${killed ? "killed leftover tirion group, " : ""}worktree back to the round's start)`);
+      log(
+        afterWait
+          ? `job ${job.step_id} fix-${round}: carrying on after the wait, from the round's starting commit`
+          : `job ${job.step_id} fix-${round}: compensated (${killed ? "killed leftover tirion group, " : ""}worktree back to the round's start)`,
+      );
     },
   });
 
@@ -387,13 +409,16 @@ export function sonarFixSteps(job: Job, context: JobContext, deps: GatekeeperDep
     stepId: `test-${round}`,
     run: async ({ priorResults = {} }) => {
       const fix = priorResults[`fix-${round}`];
-      if (skipped(fix)) return SKIPPED(round);
+      if (skipped(fix) || obj(fix)["needs_human"] !== undefined) return SKIPPED(round);
       // Before the no-change check: a round that leaves an earlier violation in place is still rejected for it.
       const { base, rejected, empty } = await checkChange();
       if (rejected.length > 0) {
         log(`job ${job.step_id}: round ${round} rejected before any push: ${rejected.join("; ")}`);
         return { round, passed: false, rejected, base };
       }
+      // After the rules check, so a rule broken by the same round is still reported as such.
+      const problem = obj(fix)["needs_human_error"];
+      if (typeof problem === "string") return { round, passed: false, needs_human_error: problem };
       if (empty || obj(fix)["changed"] !== true) return { round, passed: false, no_change: true };
       await ensureWorktreeInstalled(clonePath, worktree, installSpec);
       const changedFiles = repo.packages.length > 0 ? await changedFilesBetween(worktree, repo.defaultBranch, gitContext()) : [];
@@ -546,6 +571,11 @@ export function sonarFixSteps(job: Job, context: JobContext, deps: GatekeeperDep
           log(`job ${job.step_id}: gate never answered in time; PR #${String(prNumber)} stays open`);
           return { ...base, result: "gate timeout" };
         }
+        const asked = verdict.kind === "needs_human" ? { reason: verdict.reason, options: [...verdict.options] } : undefined;
+        if (typeof prNumber !== "number" && asked !== undefined) {
+          log(`job ${job.step_id}: left for you to decide; nothing was pushed and no PR was opened`);
+          return { ...base, result: "needs human", needs_human: asked };
+        }
         const reasons = finalRejection(priorResults, last, promptTestCommand);
         if (typeof prNumber !== "number" && reasons.length > 0) {
           log(`job ${job.step_id}: no allowed fix after ${last} repair round(s); nothing was pushed and no PR was opened`);
@@ -559,6 +589,10 @@ export function sonarFixSteps(job: Job, context: JobContext, deps: GatekeeperDep
         const comments = await github.listComments(repo.fork, prNumber);
         if (!comments.some((body) => body.includes(REJECTED_MARKER))) await github.addComment(repo.fork, prNumber, closingComment(last, verdict));
         await github.closePullRequest(repo.fork, prNumber);
+        if (asked !== undefined) {
+          log(`job ${job.step_id}: left for you to decide; closed PR #${prNumber} (branch kept)`);
+          return { ...base, result: "needs human", needs_human: asked };
+        }
         if (reasons.length > 0) {
           log(`job ${job.step_id}: no allowed fix after ${last} repair round(s); closed PR #${prNumber} (branch kept)`);
           return { ...base, result: "change rejected", rejected: [...reasons] };

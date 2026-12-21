@@ -24,10 +24,12 @@ export interface FixJob {
   readonly prNumber: number | undefined;
   readonly prUrl: string | undefined;
   readonly rounds: number | undefined;
-  /** The `done` step's result: `passed`, `rejected by gate`, `change rejected`, `tests failing` or `gate timeout`. */
+  /** The `done` step's result: `passed`, `rejected by gate`, `change rejected`, `needs human`, `tests failing` or `gate timeout`. */
   readonly result: string | undefined;
   /** Why the last change was refused before any push, when the result is `change rejected`. */
   readonly rejection?: readonly string[];
+  /** What the fixer left for a human, when the result is `needs human`. */
+  readonly decision?: { readonly reason: string; readonly options: readonly string[] };
   readonly gates: readonly GateRound[];
   /** The worker's error when the job failed outright. */
   readonly error: string | undefined;
@@ -185,6 +187,9 @@ function fixJobFacts(jobId: string, lines: readonly RunLogLine[], notFinished: F
       : undefined;
   const rejected = obj(done?.data)["rejected"];
   const rejection = Array.isArray(rejected) ? rejected.filter((r): r is string => typeof r === "string") : [];
+  const asked = obj(obj(done?.data)["needs_human"]);
+  const reason = text(asked["reason"]);
+  const options = Array.isArray(asked["options"]) ? asked["options"].filter((o): o is string => typeof o === "string") : [];
   const prNumber = steps.map((s) => s.prNumber).filter((n): n is number => n !== null).at(-1);
   return {
     jobId,
@@ -199,6 +204,7 @@ function fixJobFacts(jobId: string, lines: readonly RunLogLine[], notFinished: F
     rounds: count(obj(done?.data)["rounds"]),
     result: done?.outcome,
     ...(rejection.length === 0 ? {} : { rejection }),
+    ...(reason === undefined ? {} : { decision: { reason, options } }),
     gates,
     error: lastOutcome?.outcome === "failed" ? lastOutcome.reason : undefined,
     waiting,

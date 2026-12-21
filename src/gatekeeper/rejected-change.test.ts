@@ -39,7 +39,7 @@ function apply(dir: string, edit: Edit): void {
 }
 
 /** Runs one fix job for real over a shallow clone of a local fork; the fixer makes `edits[round]`. */
-async function runFix(edits: readonly Edit[], gates: readonly ("OK" | "ERROR")[] = ["OK"], testCommand = "true") {
+async function runFix(edits: readonly Edit[], gates: readonly ("OK" | "ERROR")[] = ["OK"], testCommand = "true", replies: readonly (string | undefined)[] = []) {
   const dataDir = tempDir();
   const fork = makeFork();
   const seed = join(tempDir(), "seed");
@@ -62,7 +62,7 @@ async function runFix(edits: readonly Edit[], gates: readonly ("OK" | "ERROR")[]
     prompts.push(readFileSync(value("--prompt").replace(/^@/, ""), "utf8"));
     pushed.push(branchSha(fork, BRANCH));
     apply(value("--cd") || (inv.cwd ?? ""), edits[prompts.length - 1] ?? {});
-    return { exitCode: 0, signal: null, stderr: "", stdout: JSON.stringify({ schema_version: 1, exit_code: 0, exit_classification: "success", session_id: "s", final_text: "ok" }) };
+    return { exitCode: 0, signal: null, stderr: "", stdout: JSON.stringify({ schema_version: 1, exit_code: 0, exit_classification: "success", session_id: "s", final_text: replies[prompts.length - 1] ?? "ok" }) };
   };
   // A resumed session is not given --cd, so every round is told where the worktree is.
   const worktree = join(dataDir, "worktrees", "sonar-fix_shop_K");
@@ -87,6 +87,63 @@ async function runFix(edits: readonly Edit[], gates: readonly ("OK" | "ERROR")[]
 }
 
 const FIX: Edit = { "src/a.ts": "good\n" };
+
+const REASON = "Refusing paths outside the directory would break --config.";
+const ASKS = `Not mine to decide.\n\n\`\`\`needs-human\n${JSON.stringify({ reason: REASON, options: ["Accept the warning", "Deprecate the option first"] })}\n\`\`\``;
+const DECISION = { reason: REASON, options: ["Accept the warning", "Deprecate the option first"] };
+
+describe("a fix that needs a human", () => {
+  it("opens no PR, runs no repair round and is listed for you to decide", async () => {
+    const r = await runFix([{}, {}, {}], ["OK"], "true", [ASKS]);
+    expect(r.prompts).toHaveLength(1);
+    expect(r.sha()).toBeUndefined();
+    expect(r.github.calls).toEqual([]);
+    expect(r.done).toMatchObject({ step: "done", outcome: "needs human", data: { rounds: 1, needs_human: DECISION } });
+    expect(r.report.main).toContain(
+      `## For you to decide\n\n- **ts:S1 in shop** (src/a.ts:1): ${REASON} Options: (1) Accept the warning (2) Deprecate the option first No PR.\n\n## Needs you\n\n- Nothing besides the decisions above.`,
+    );
+    expect(r.report.main).toContain("Nothing I know of: no job failed.");
+    expect(r.report.details).toContain("needs human");
+    expect(r.report.json.facts.forYouToDecide).toEqual([{ jobId: "sonar-fix:shop:K", repo: "shop", issueKey: "K", rule: "ts:S1", file: "src/a.ts:1", ...DECISION, prUrl: null }]);
+    expect(r.report.json.facts.fixJobs[0]).toMatchObject({ result: "needs human", decision: DECISION });
+  }, 30_000);
+
+  it("pushes nothing even if the fixer changed files all the same", async () => {
+    const r = await runFix([FIX], ["OK"], "true", [ASKS]);
+    expect(r.sha()).toBeUndefined();
+    expect(r.github.calls).toEqual([]);
+    expect(r.done).toMatchObject({ outcome: "needs human" });
+  }, 30_000);
+
+  it("in a repair of an open PR closes it, saying what there is to decide", async () => {
+    const r = await runFix([FIX, {}, {}], ["ERROR"], "true", [undefined, ASKS]);
+    expect(r.prompts).toHaveLength(2);
+    expect(r.sha()).toBe(r.pushed[1]);
+    expect(r.github.prs[0]?.state).toBe("closed");
+    expect(r.github.prs[0]?.comments[0]).toContain("Closing: this needs a human decision. After 1 repair round, the fixer asked for a human decision");
+    expect(r.github.prs[0]?.comments[0]).toContain("- Deprecate the option first");
+    expect(r.done).toMatchObject({ outcome: "needs human" });
+    expect(r.report.main).toContain("I closed [PR #1]");
+    expect(r.report.main).not.toContain("Decide on the closed");
+    expect(r.report.json.facts.forYouToDecide[0]?.prUrl).toContain("/pull/1");
+  }, 30_000);
+
+  it("with a malformed block is a failed round: nothing of it is pushed, and the next one is told why", async () => {
+    const r = await runFix([FIX, {}], ["OK"], "true", ["```needs-human\nnot json\n```"]);
+    expect(r.pushed).toEqual([undefined, undefined]);
+    expect(r.prompts[1]).toContain("Your needs-human block could not be read: the block does not hold valid JSON.");
+    // the second round changed nothing either
+    expect(r.sha()).toBeUndefined();
+    expect(r.done).toMatchObject({ outcome: "tests failing", data: { rounds: 2 } });
+    expect(r.report.main).not.toContain("For you to decide");
+  }, 30_000);
+
+  it("after a rejected round, a malformed one does not let the rejected commit into what is pushed", async () => {
+    const r = await runFix([{ ...FIX, "yarn.lock": "v2\n" }, { "yarn.lock": "v1\n" }, { "src/a.ts": "best\n" }], ["OK"], "true", [undefined, "```needs-human\n{}\n```"]);
+    expect(r.done).toMatchObject({ outcome: "passed" });
+    expect(await git(r.fork, ["log", "--format=", "--name-only", `main..${BRANCH}`])).not.toContain("yarn.lock");
+  }, 30_000);
+});
 
 describe("a change that breaks the rules", () => {
   it.each<[string, Edit, string]>([
@@ -124,7 +181,10 @@ describe("a change that breaks the rules", () => {
     for (const prompt of r.prompts) {
       expect(prompt).toContain("matching `**/migrations/**`");
       expect(prompt).toContain("anything under `.github/`, any lockfile, or SonarQube config");
-      expect(prompt).toContain("`NOSONAR`, `eslint-disable`, `@ts-ignore` or `@ts-nocheck`");
+      expect(prompt).toContain("`NOSONAR`, `eslint-disable`, `oxlint-disable`, `biome-ignore`, `@ts-ignore` or `@ts-nocheck`");
+      expect(prompt).toContain("`@ts-expect-error` outside test files");
+      expect(prompt).toContain("Do not change user-facing behaviour (CLI options, configuration, API, defaults, file formats)");
+      expect(prompt).toContain("```needs-human\n");
       expect(prompt).toContain("deletes or renames a test, or skips one");
     }
   }, 30_000);

@@ -76,6 +76,7 @@ export function openerFacts(facts: NightFacts): Record<string, number | string> 
     failed: tried.filter((j) => j.error !== undefined || j.result === "tests failing" || j.result === "change rejected").length,
     ...(gateNeverAnswered > 0 ? { gate_never_answered: gateNeverAnswered } : {}),
     restarts: facts.restarts.length,
+    ...(tried.some((j) => j.decision !== undefined) ? { left_for_a_human: tried.filter((j) => j.decision !== undefined).length } : {}),
     usage_limit_waits: facts.limits.length,
     ending: facts.ending,
   };

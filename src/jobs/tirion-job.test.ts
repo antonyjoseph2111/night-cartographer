@@ -71,7 +71,8 @@ describe("tirion job on a usage limit", () => {
 
     writeFileSync(join(worktree, "README.md"), "half-done edit by the limited run\n");
     advance(1);
-    expect(await processNextJob(deps)).toEqual({ kind: "done", jobId: "fix-1", compensated: ["fixer"], replayed: 0 });
+    expect(await processNextJob(deps)).toEqual({ kind: "done", jobId: "fix-1", compensated: [], replayed: 0 });
+    expect(messages.filter((m) => m.includes("compensated"))).toEqual([]);
     expect(queue.get(item.id)?.state).toBe("done");
     expect(models()).toEqual(["claude-sonnet-5-5", "claude-sonnet-5-5"]);
     // the limited run's half-done edit was reset before the re-run

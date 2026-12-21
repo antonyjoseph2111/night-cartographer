@@ -246,6 +246,17 @@ function needsYou(facts: NightFacts): string[] {
   return items;
 }
 
+/** One line per fix the fixer left for a human: why, what could be done, and the PR closed for it. */
+function decisionItems(facts: NightFacts): string[] {
+  return facts.fixJobs.flatMap((job) => {
+    if (job.decision === undefined) return [];
+    const where = job.file === undefined ? "" : ` (${job.file})`;
+    const options = job.decision.options.map((option, i) => `(${i + 1}) ${option}`).join(" ");
+    const pr = job.prNumber === undefined ? "No PR." : `I closed ${prRef(job)}.`;
+    return [`**${issueName(job)}**${where}: ${job.decision.reason} Options: ${options} ${pr}`];
+  });
+}
+
 const cell = (value: string | number | undefined): string => {
   if (value === undefined) return "—";
   const flat = String(value).replaceAll("\n", " ");
@@ -270,6 +281,8 @@ function details(facts: NightFacts, events: readonly Timed[], wrong: readonly st
   }
   out.push("", "### Timeline", "");
   out.push(...(events.length === 0 ? ["Nothing unusual."] : events.map((e) => `- ${e.text}`)));
+  const decisions = decisionItems(facts);
+  if (decisions.length > MAX_LIST) out.push("", "### Everything for you to decide", "", ...decisions.map((d) => `- ${d}`));
   if (wrong.length > MAX_LIST) out.push("", "### Everything that went wrong", "", ...wrong.map((w) => `- ${w}`));
   out.push("", "### Run facts", "");
   const runs = facts.durableRuns.map((r) => `\`${r.runId}\` (${r.status})`).join(", ");
@@ -299,10 +312,12 @@ export function renderReport(facts: NightFacts, options: RenderOptions): Morning
   const events = timeline(facts, tz);
   const wrong = wrongItems(facts, tz);
   const tried = facts.fixJobs.some((j) => j.tried);
+  const decisions = decisionItems(facts);
+  const allPassed = tried && decisions.length === 0;
   const wrongShown =
     wrong.length > 0
       ? list(wrong, MAX_LIST, (n) => `…and ${n} more under "Everything that went wrong" below.`)
-      : [facts.lines === 0 ? "Nothing, because nothing ran." : tried ? "Nothing I know of: every fix I tried passed the gate and no job failed." : "Nothing I know of: no job failed."];
+      : [facts.lines === 0 ? "Nothing, because nothing ran." : allPassed ? "Nothing I know of: every fix I tried passed the gate and no job failed." : "Nothing I know of: no job failed."];
   const needs = needsYou(facts);
   const main = [
     `# Morning report, ${date}`,
@@ -318,9 +333,12 @@ export function renderReport(facts: NightFacts, options: RenderOptions): Morning
     "",
     ...wrongShown.map((w) => `- ${w}`),
     "",
+    ...(decisions.length === 0
+      ? []
+      : ["## For you to decide", "", ...list(decisions, MAX_LIST, (n) => `…and ${n} more under "Everything for you to decide" below.`).map((d) => `- ${d}`), ""]),
     "## Needs you",
     "",
-    ...(needs.length === 0 ? ["- Nothing. The coffee's all yours."] : needs.map((n) => `- ${n}`)),
+    ...(needs.length === 0 ? [decisions.length === 0 ? "- Nothing. The coffee's all yours." : "- Nothing besides the decisions above."] : needs.map((n) => `- ${n}`)),
     "",
     "— your night shift",
   ].join("\n");

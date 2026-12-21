@@ -14,6 +14,8 @@ export interface StepContext {
   readonly idempotencyKey: string;
   /** Results of the earlier steps in this run, by step id (given to `run` only). */
   readonly priorResults?: Readonly<Record<string, JsonValue>>;
+  /** Given to `compensate` when the step stopped to wait (`StepParked`), rather than being cut off. */
+  readonly afterWait?: boolean;
 }
 
 /** A journaled side-effect step and the compensation that undoes a partial run of it. */
@@ -33,9 +35,10 @@ export interface SagaInput {
 
 /**
  * Thrown by a step's `run` when it cannot finish now but has not failed (for example a usage limit).
- * The saga stops without journaling a failure: the step stays `started`, exactly as if the process
- * had died, so the next run of the saga compensates it and runs it again under the same idempotency
- * key, while earlier steps replay from the journal. `runSaga` rethrows it once the step is parked.
+ * The saga stops without journaling a failure: the step stays `started`, as if the process had died,
+ * so the next run of the saga compensates it and runs it again under the same idempotency key, while
+ * earlier steps replay from the journal. `runSaga` notes the wait in the journal, so that run does not
+ * report it as something undone, then rethrows it.
  */
 export type ParkWaitKind = "limit" | "hold" | "gate";
 
@@ -63,7 +66,7 @@ export class StepParked extends Error {
 
 export interface SagaResult {
   readonly receipt: OmegaDurableTaskEpochReceipt;
-  /** Steps that were found `started` with no result and were compensated before re-running. */
+  /** Steps a dead driver left half done, compensated before re-running. A step that only waited is not one. */
   readonly compensated: readonly string[];
 }
 
@@ -104,6 +107,36 @@ function stepById(steps: readonly SagaStep[], stepId: string): SagaStep {
   return step;
 }
 
+// A parked step and one a dead driver was running look alike: both are `started`. The note of a wait is
+// keyed by the record of that one run of the step, so a later run that is cut off has none.
+const waitsTaskId = (taskId: string): string => `waits:${taskId}`;
+const waitKey = (record: { readonly fingerprint: string }): string => `wait:${record.fingerprint}`;
+
+/** Notes that the running step stopped to wait, with what had been compensated before it did. */
+async function noteWait({ taskId, epochId, journal }: SagaInput, compensated: readonly string[]): Promise<void> {
+  for (const record of await journal.list({ taskId, epochId, status: "started" })) {
+    await journal.save({
+      taskId: waitsTaskId(taskId),
+      epochId,
+      stepId: record.stepId,
+      idempotencyKey: waitKey(record),
+      stepKind: "compute",
+      status: "succeeded",
+      result: { compensated: [...compensated] },
+    });
+  }
+}
+
+/** Compensates a step left `started`; returns the steps to report as compensated because of it. */
+async function recover(step: StepContext, { steps, journal }: SagaInput): Promise<string[]> {
+  const record = await journal.get(step.idempotencyKey);
+  const wait = record === undefined ? undefined : await journal.get(waitKey(record));
+  await stepById(steps, step.stepId).compensate(wait === undefined ? step : { ...step, afterWait: true });
+  if (wait === undefined) return [step.stepId];
+  const earlier = (wait.result as { compensated?: unknown } | undefined)?.compensated;
+  return Array.isArray(earlier) ? earlier.filter((id): id is string => typeof id === "string") : [];
+}
+
 /**
  * Runs (or resumes) a saga (Omega durable-task journal, cookbook recipe 42). Each step is journaled
  * `started` before it runs. Succeeded steps replay from the journal. A step still `started` with no
@@ -122,8 +155,9 @@ export async function runSaga(input: SagaInput): Promise<SagaResult> {
     staleAfterMs: 0,
   });
   const interrupted = interruptedSteps(plan);
-  for (const step of interrupted) await stepById(steps, step.stepId).compensate(step);
-  const compensated = interrupted.map((step) => step.stepId);
+  const found = new Set<string>();
+  for (const step of interrupted) for (const id of await recover(step, input)) found.add(id);
+  const compensated = [...found];
   let park: (parked: StepParked) => void = () => undefined;
   const parked = new Promise<never>((_, reject) => (park = reject));
   // A parked step leaves the epoch pending for good; the race rejects as soon as it parks.
@@ -132,8 +166,12 @@ export async function runSaga(input: SagaInput): Promise<SagaResult> {
     epochId,
     steps: toOmegaSteps(steps, park),
     journal,
-    takeOverStepIds: compensated,
+    takeOverStepIds: interrupted.map((step) => step.stepId),
   });
-  const receipt = await Promise.race([epoch, parked]);
-  return { receipt, compensated };
+  try {
+    return { receipt: await Promise.race([epoch, parked]), compensated };
+  } catch (error) {
+    if (error instanceof StepParked) await noteWait(input, compensated);
+    throw error;
+  }
 }

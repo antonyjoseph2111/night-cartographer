@@ -104,6 +104,29 @@ describe("a good night", () => {
   });
 });
 
+describe("more decisions than fit one screen", () => {
+  it("lists five, and all of them below", () => {
+    const lines = Array.from({ length: 7 }, (_, i) => ({
+      kind: "step" as const,
+      at: "2026-12-20T02:00:00.000Z",
+      jobId: `sonar-fix:shop:K${i}`,
+      step: "done",
+      outcome: "needs human",
+      durationMs: 0,
+      model: null,
+      sessionId: null,
+      prNumber: null,
+      gateStatus: null,
+      data: { repo: "shop", rule: `ts:S${i}`, needs_human: { reason: `why ${i}.`, options: ["a"] } },
+    }));
+    const r = renderReport(nightFacts(lines), { timeZone: "UTC", now: NOW });
+    expect(section(r.main, "## For you to decide")).toHaveLength(6);
+    expect(r.main).toContain('- …and 2 more under "Everything for you to decide" below.');
+    expect(r.details).toContain("### Everything for you to decide");
+    expect(r.details).toContain("- **ts:S6 in shop**: why 6. Options: (1) a No PR.");
+  });
+});
+
 describe("a night with a kill and a restart", () => {
   it("says when I went down, which step I resumed from, and that nothing ran twice", async () => {
     const r = await report("restart");

@@ -28,7 +28,9 @@ export const MAX_REASONS = 20;
 
 const LOCKFILE = /(?:^|\/)(?:package-lock\.json|npm-shrinkwrap\.json|packages\.lock\.json|pnpm-lock\.yaml|go\.sum|gradle\.lockfile|[^/]+\.lockb?)$/i;
 const SONAR_CONFIG = /(?:^|\/)(?:\.?sonar[^/]*\.properties|\.sonar(?:lint|qube|cloud)\/.*)$/i;
-const SUPPRESSION = /NOSONAR|eslint-disable(?:-next-line|-line)?|@ts-ignore|@ts-nocheck/gi;
+const SUPPRESSION = /NOSONAR|(?:eslint|oxlint)-disable(?:-next-line|-line)?|biome-ignore(?:-all|-start|-end)?|@ts-ignore|@ts-nocheck|@ts-expect-error/gi;
+/** Test files may assert that something does not type-check, so `@ts-expect-error` is theirs to use. */
+const TEST_SUPPRESSION = new RegExp(SUPPRESSION.source.replace("|@ts-expect-error", ""), SUPPRESSION.flags);
 
 const SCRIPT_FILE = /\.[cm]?[jt]sx?$/i;
 
@@ -41,7 +43,8 @@ export function guardRules(exclude: readonly string[]): string {
     "Your full diff against the base branch is checked before anything is pushed. It is rejected if it:",
     ...(exclude.length === 0 ? [] : [`- adds, edits or deletes a file matching ${exclude.map((glob) => `\`${glob}\``).join(", ")};`]),
     "- adds, edits or deletes anything under `.github/`, any lockfile, or SonarQube config;",
-    "- adds a `NOSONAR`, `eslint-disable`, `@ts-ignore` or `@ts-nocheck`;",
+    "- adds a `NOSONAR`, `eslint-disable`, `oxlint-disable`, `biome-ignore`, `@ts-ignore` or `@ts-nocheck`",
+    "  comment, or a `@ts-expect-error` outside test files;",
     "- deletes or renames a test, or skips one (`.skip`, `.todo`, `.only`, `xit` and the like).",
   ].join("\n");
 }
@@ -158,19 +161,20 @@ function pathReasons(files: readonly FileChange[], exclude: readonly string[]): 
 }
 
 /** From the first suppression to the end of the line: what makes a moved suppression recognisable. */
-const suppressionText = (line: string): string | undefined => {
-  const at = line.search(SUPPRESSION);
+const suppressionText = (line: string, pattern: RegExp): string | undefined => {
+  const at = line.search(pattern);
   return at < 0 ? undefined : line.slice(at).trim();
 };
 
 /** A suppression the same file already had, on a line that was only edited or moved, is not new. */
 function suppressionReasons(files: readonly FileChange[]): string[] {
   return files.flatMap(({ path, added, removed }) => {
-    const wasThere = pool(removed.flatMap((line) => suppressionText(line) ?? []));
+    const pattern = isTestIssuePath(path) ? TEST_SUPPRESSION : SUPPRESSION;
+    const wasThere = pool(removed.flatMap((line) => suppressionText(line, pattern) ?? []));
     return added.flatMap(({ line, text }) => {
-      const found = suppressionText(text);
+      const found = suppressionText(text, pattern);
       if (found === undefined || wasThere(found)) return [];
-      const names = [...new Set([...text.matchAll(SUPPRESSION)].map(([name]) => name))];
+      const names = [...new Set([...text.matchAll(pattern)].map(([name]) => name))];
       return [`${path}:${line}: adds the suppression ${names.join(", ")}`];
     });
   });
