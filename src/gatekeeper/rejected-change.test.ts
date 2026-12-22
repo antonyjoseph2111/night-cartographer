@@ -185,7 +185,8 @@ describe("a change that breaks the rules", () => {
       expect(prompt).toContain("`@ts-expect-error` outside test files");
       expect(prompt).toContain("Do not change user-facing behaviour (CLI options, configuration, API, defaults, file formats)");
       expect(prompt).toContain("```needs-human\n");
-      expect(prompt).toContain("deletes or renames a test, or skips one");
+      expect(prompt).toContain("deletes or renames a test, skips one");
+      expect(prompt).toContain("removes assertions (`expect(...)`, `assert(...)`)");
     }
   }, 30_000);
 
