@@ -1,8 +1,9 @@
-import { accessSync, constants, existsSync, mkdtempSync, rmSync, statSync, statfsSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { parseFlags } from "../cli/flags.js";
 import { describeModel, loadNightshiftConfig, type NightshiftConfig, type RepoConfig } from "../config/nightshift.js";
+import { GIB, freeBytesAt } from "../gatekeeper/disk.js";
 import { ensureBaseCheckout, gitAuthEnv, runCommand, runTests, type CommandResult, type TestRun } from "../gatekeeper/git.js";
 import { safeId } from "../gatekeeper/sonar-fix.js";
 import { resolveGitBin } from "../git-bin.js";
@@ -16,7 +17,8 @@ import { trimTrailingSlashes } from "../sonar/strings.js";
 import { isExcludedIssuePath } from "../sonar/top-issues.js";
 import { tirionEnv } from "../tirion/runner.js";
 
-export const DEFAULT_MIN_FREE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
+// One sonar-fix worktree with node_modules is ~1.6 GB; leave room for the clones and a long night.
+export const DEFAULT_MIN_FREE_BYTES = 25 * GIB;
 export const DEFAULT_PREFLIGHT_HTTP_TIMEOUT_MS = 15_000;
 export const DEFAULT_PREFLIGHT_TEST_TIMEOUT_MS = 15 * 60_000;
 
@@ -101,17 +103,6 @@ export function redactToken(text: string, token: string | undefined): string {
 }
 
 const realGithubFetch: PreflightHttpFetch = (url, init) => fetch(url, init);
-
-function realFreeBytesAt(targetPath: string): number {
-  let probe = targetPath;
-  while (!existsSync(probe)) {
-    const parent = dirname(probe);
-    if (parent === probe) break;
-    probe = parent;
-  }
-  const stats = statfsSync(probe);
-  return Number(stats.bavail) * Number(stats.bsize);
-}
 
 /** Pure check of required environment variables (names only, never values). */
 export function checkRequiredEnv(
@@ -519,7 +510,7 @@ export function checkOmegaHomeWritable(env: Readonly<Record<string, string | und
   }
 }
 
-export function checkDiskSpace(targetPath: string, minFreeBytes: number, getFreeBytes: (path: string) => number = realFreeBytesAt): PreflightCheck {
+export function checkDiskSpace(targetPath: string, minFreeBytes: number, getFreeBytes: (path: string) => number = freeBytesAt): PreflightCheck {
   try {
     const free = getFreeBytes(targetPath);
     const gib = (bytes: number) => (bytes / (1024 * 1024 * 1024)).toFixed(2);

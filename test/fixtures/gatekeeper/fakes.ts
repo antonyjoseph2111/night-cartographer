@@ -32,8 +32,8 @@ interface FakePr {
 
 const reply = (status: number, body: unknown) => ({ status, ok: status < 300, text: async () => (body === undefined ? "" : JSON.stringify(body)) });
 
-/** An in-memory GitHub REST API for one fork: pulls, their comments, open and close. */
-export function fakeGitHub(repo: string) {
+/** An in-memory GitHub REST API for one fork: branches, pulls, their comments, open and close. */
+export function fakeGitHub(repo: string, branches: () => readonly string[] = () => []) {
   const prs: FakePr[] = [];
   const calls: { method: string; path: string; auth: string | undefined }[] = [];
   const fetch: HttpFetch = async (url, init) => {
@@ -42,10 +42,16 @@ export function fakeGitHub(repo: string) {
     calls.push({ method: init.method, path, auth: init.headers["Authorization"] });
     const body = init.body === undefined ? {} : (JSON.parse(init.body) as Record<string, string>);
     const base = `/repos/${repo}`;
+    const refs = `${base}/git/matching-refs/heads/`;
+    if (init.method === "GET" && path.startsWith(refs)) {
+      const prefix = path.slice(refs.length);
+      return reply(200, branches().filter((b) => b.startsWith(prefix)).map((b) => ({ ref: `refs/heads/${b}` })));
+    }
     if (init.method === "GET" && path === `${base}/pulls`) {
       const head = (parsed.searchParams.get("head") ?? "").split(":")[1];
       const state = parsed.searchParams.get("state");
-      return reply(200, prs.filter((p) => p.head === head && p.state === state).map((p) => ({ number: p.number, html_url: `https://github.com/${repo}/pull/${p.number}`, state: p.state, head: { ref: p.head } })));
+      // newest first, as GitHub lists them
+      return reply(200, prs.filter((p) => p.head === head && (state === "all" || p.state === state)).reverse().map((p) => ({ number: p.number, html_url: `https://github.com/${repo}/pull/${p.number}`, state: p.state, head: { ref: p.head } })));
     }
     if (init.method === "POST" && path === `${base}/pulls`) {
       if (prs.some((p) => p.head === body["head"] && p.state === "open")) return reply(422, { message: "Validation Failed", errors: [{ message: "A pull request already exists" }] });

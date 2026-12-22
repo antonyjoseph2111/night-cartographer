@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { compileGlob, type IssuePathFilter } from "../sonar/issue-filter.js";
 import { trimTrailingSlashes } from "../sonar/strings.js";
@@ -84,6 +85,8 @@ export interface SonarFixConfig {
   readonly topIssues: number;
   /** Repair rounds after the first fix, when tests or the quality gate fail. */
   readonly maxRepairRounds: number;
+  /** A file of issue keys no sweep picks; `loadNightshiftConfig` makes it absolute. */
+  readonly skipIssuesFile?: string;
 }
 
 export interface BudgetConfig {
@@ -267,6 +270,13 @@ function parsePaths(value: unknown, where: string): string[] {
   });
 }
 
+function parseRepoFile(value: unknown, where: string): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  const path = nonBlank(value) ? normalizePathPrefix(value) : "";
+  if (path === "" || path.startsWith("/") || path.split("/").includes("..")) throw new Error(`${where} must be a path inside the repo`);
+  return path;
+}
+
 function parseMap(docs: unknown, budget: unknown, where: string): MapConfig | undefined {
   const mapping = (value: unknown, key: string, allowed: readonly string[]): Record<string, unknown> => {
     if (value === undefined || value === null) return {};
@@ -396,6 +406,7 @@ export function parseNightshiftConfig(doc: unknown): NightshiftConfig {
   if (!isRecord(doc)) throw new Error("nightshift.yaml must be a mapping");
   const sonarFix = section(doc, "sonar_fix");
   const budget = section(doc, "budget");
+  const skipIssuesFile = parseRepoFile(sonarFix["skip_issues_file"], "sonar_fix.skip_issues_file");
   return {
     models: parseModels(doc["models"]),
     limits: parseLimits(doc["limits"]),
@@ -403,6 +414,7 @@ export function parseNightshiftConfig(doc: unknown): NightshiftConfig {
     sonarFix: {
       topIssues: count(sonarFix["top_issues"], "sonar_fix.top_issues", DEFAULT_CONFIG.sonarFix.topIssues, 1),
       maxRepairRounds: count(sonarFix["max_repair_rounds"], "sonar_fix.max_repair_rounds", DEFAULT_CONFIG.sonarFix.maxRepairRounds, 0),
+      ...(skipIssuesFile === undefined ? {} : { skipIssuesFile }),
     },
     budget: {
       maxTirionRunsPerNight: count(
@@ -436,9 +448,16 @@ export function parseNightshiftYaml(text: string, source = "nightshift.yaml"): N
   }
 }
 
-/** Thin I/O boundary: reads nightshift.yaml at `path`; a missing file means every default. */
+/**
+ * Thin I/O boundary: reads nightshift.yaml at `path`; a missing file means every default. Paths in it are
+ * relative to its directory (the repo root).
+ */
 export function loadNightshiftConfig(path: string): NightshiftConfig {
-  return existsSync(path) ? parseNightshiftYaml(readFileSync(path, "utf8"), path) : DEFAULT_CONFIG;
+  if (!existsSync(path)) return DEFAULT_CONFIG;
+  const config = parseNightshiftYaml(readFileSync(path, "utf8"), path);
+  const { skipIssuesFile } = config.sonarFix;
+  if (skipIssuesFile === undefined) return config;
+  return { ...config, sonarFix: { ...config.sonarFix, skipIssuesFile: resolve(dirname(path), skipIssuesFile) } };
 }
 
 /** The model an agent runs on. Throws for an agent the config does not name. */

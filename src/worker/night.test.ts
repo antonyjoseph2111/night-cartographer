@@ -12,6 +12,7 @@ import { tempDir, waitFor } from "../test-helpers.js";
 import type { TirionRunner } from "../tirion/runner.js";
 import { verifyNightStores } from "../verify/verify-log.js";
 import { parseWorkerArgs } from "./args.js";
+import { durableRunsPath } from "./durable.js";
 import { GATE_SETTLE_MS, WAIT_HEARTBEAT_MS, closeNight, nightPath, openNight } from "./night.js";
 import { runWorker } from "./run.js";
 
@@ -119,7 +120,7 @@ describe("a night run", () => {
     expect(Math.min(...gaps)).toBeGreaterThanOrEqual(WAIT_HEARTBEAT_MS);
     expect(Math.max(...gaps)).toBeLessThanOrEqual(WAIT_HEARTBEAT_MS + 5 * MIN);
 
-    const verified = await verifyNightStores({ dataDir: s.dataDir });
+    const verified = await verifyNightStores({ dataDir: s.dataDir, runStorePath: durableRunsPath(s.dataDir) });
     expect(verified.report).toContain("PASS: verified 6 store(s)");
   }, 60_000);
 

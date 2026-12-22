@@ -19,6 +19,27 @@ describe("createGitHubClient", () => {
     expect(gh.calls.every((c) => c.auth === `Bearer ${TOKEN}`)).toBe(true);
   });
 
+  it("says whether a branch exists by its exact name, and finds its PR in any state", async () => {
+    const gh = fakeGitHub("acme/shop", () => ["nightshift/sonar-AY-10"]);
+    const client = createGitHubClient({ token: TOKEN }, gh.fetch);
+    expect(await client.branchExists("acme/shop", "nightshift/sonar-AY-10")).toBe(true);
+    // only a prefix of another branch
+    expect(await client.branchExists("acme/shop", "nightshift/sonar-AY-1")).toBe(false);
+    expect(gh.calls[0]?.path).toBe("/repos/acme/shop/git/matching-refs/heads/nightshift/sonar-AY-10");
+    await client.createPullRequest("acme/shop", { title: "t", head: "b", base: "main", body: "" });
+    await client.closePullRequest("acme/shop", 1);
+    expect(await client.findPullRequest("acme/shop", "b")).toMatchObject({ number: 1, state: "closed" });
+    expect(await client.findPullRequest("acme/shop", "other")).toBeUndefined();
+  });
+
+  it("throws rather than answer that a branch is missing when the check did not work", async () => {
+    const answering = (status: number, body: string): HttpFetch => async () => ({ status, ok: status < 300, text: async () => body });
+    const check = (fetch: HttpFetch) => createGitHubClient({ token: TOKEN }, fetch).branchExists("a/b", "x");
+    await expect(check(answering(404, '{"message":"Not Found"}'))).rejects.toBeInstanceOf(GitHubApiError);
+    await expect(check(answering(429, ""))).rejects.toBeInstanceOf(GitHubApiError);
+    await expect(check(answering(200, "{}"))).rejects.toThrow("no list of refs");
+  });
+
   it("throws API errors that name the call but not the token", async () => {
     const gh = fakeGitHub("acme/shop");
     const client = createGitHubClient({ token: TOKEN }, gh.fetch);
@@ -74,6 +95,8 @@ describe("createGitHubClient", () => {
     await expect(client.closePullRequest("actualbudget/actual", 1)).rejects.toThrow("fork safety");
     await expect(client.listComments("actualbudget/actual", 1)).rejects.toThrow("fork safety");
     await expect(client.addComment("actualbudget/actual", 1, "hi")).rejects.toThrow("fork safety");
+    await expect(client.branchExists("actualbudget/actual", "nightshift/x")).rejects.toThrow("fork safety");
+    await expect(client.findPullRequest("actualbudget/actual", "nightshift/x")).rejects.toThrow("fork safety");
     await expect(
       client.createPullRequest("antonyjoseph2111/actual", { title: "fix", head: "nightshift/x", base: "main", body: "" }),
     ).rejects.toThrow('fork safety: refused PR base "main" on "antonyjoseph2111/actual" (expected "master")');

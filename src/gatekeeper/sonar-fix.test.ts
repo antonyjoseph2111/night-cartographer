@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { FileOmegaDurableTaskJournalStore, type WorkQueue } from "@future-agi/omega-core";
 import { branchSha, fakeGitHub, fakeSonar, makeFork, rawIssue } from "../../test/fixtures/gatekeeper/fakes.js";
 import { parseNightshiftConfig } from "../config/nightshift.js";
-import { createGitHubClient } from "../github/client.js";
+import { createGitHubClient, type HttpFetch } from "../github/client.js";
 import { openJobQueue, recoverStaleWork, submitJob } from "../jobs/queue.js";
 import { journalPath, queuePath } from "../paths.js";
 import { generateReport } from "../report/generate.js";
@@ -15,6 +15,8 @@ import { FAKE_TIRION, noSleep, tempDir, waitFor } from "../test-helpers.js";
 import type { TirionRunner } from "../tirion/runner.js";
 import { drainQueue, processNextJob, type JobHandler, type ProcessDeps, type ProcessOutcome } from "../worker/process.js";
 import { nextNightStart, openFallbackBudget, openTirionBudget } from "./budget.js";
+import { GIB, LOW_DISK_BYTES, LOW_DISK_RETRY_MS } from "./disk.js";
+import { git } from "./git.js";
 import { openInFlightTracker } from "./in-flight.js";
 import type { RunLogEvent } from "./run-log.js";
 import {
@@ -22,6 +24,9 @@ import {
   SONAR_FIX_TYPE,
   SONAR_SWEEP_TYPE,
   budgetAdmission,
+  diskAdmission,
+  dropFinishedWorktrees,
+  dropWorktree,
   fixJob,
   gatekeeperAdmission,
   runLogPath,
@@ -46,6 +51,10 @@ interface Scenario {
   readonly maxRepairRounds?: number;
   readonly maxRuns?: number;
   readonly issues?: number;
+  /** Replaces the git removal of a finished job's worktree. */
+  readonly removeWorktree?: GatekeeperDeps["removeWorktree"];
+  /** Makes GitHub refuse every write, so the job fails after its branch is pushed. */
+  readonly githubFails?: boolean;
 }
 
 function setup(scenario: Scenario) {
@@ -76,13 +85,17 @@ function setup(scenario: Scenario) {
     config,
     dataDir,
     sonar: () => sonarClient,
-    github: () => createGitHubClient({ token: "gh-token" }, github.fetch),
+    github: () =>
+      createGitHubClient({ token: "gh-token" }, async (url, init) =>
+        scenario.githubFails === true && init.method !== "GET" ? { status: 500, ok: false, text: async () => "" } : github.fetch(url, init),
+      ),
     githubToken: () => "gh-token",
     budget,
     enqueue: (job) => submitJob(queue, job),
     tirionBin: FAKE_TIRION,
     sleep: noSleep,
     log,
+    ...(scenario.removeWorktree === undefined ? {} : { removeWorktree: scenario.removeWorktree }),
   };
   /** Worker deps on the queue and journal files; `crashAt` makes that step hang after its effects, like a killed worker. */
   const worker = (crashAt?: { step: string; crashed: () => void }): ProcessDeps => {
@@ -157,7 +170,7 @@ describe("sonar-fix job", () => {
     expect(prompt).toContain("- Rule: typescript:S2259");
     expect(prompt).toContain("- File: README.md:1");
     expect(prompt).toContain("never\nmark the issue as false positive");
-    expect(s.messages).toContain("sweep shop: 1 open issues, picked 1, enqueued 1 fix job(s) (0 already queued)");
+    expect(s.messages).toContain("sweep shop: 1 open issues, picked 1, enqueued 1 fix job(s) (0 already queued, 0 skipped)");
   }, 30_000);
 
   it("a fix that fails the gate is repaired in the same Tirion session and passes", async () => {
@@ -236,7 +249,7 @@ describe("the issues filter", () => {
       config,
       dataDir,
       sonar: () => createSonarClient({ http: createSonarHttp({ baseUrl: "https://sonarcloud.io", token: "t", organization: "acme" }, fetch), organization: "acme" }),
-      github: () => createGitHubClient({ token: "gh" }),
+      github: () => createGitHubClient({ token: "gh" }, fakeGitHub("acme/shop").fetch),
       githubToken: () => undefined,
       budget: openTirionBudget({ maxRuns: 1, dir: join(dataDir, "budget"), now: Date.now() }),
       enqueue: (job) => {
@@ -247,8 +260,122 @@ describe("the issues filter", () => {
     });
     await steps[0]?.run({ stepId: "sweep", idempotencyKey: "k" });
     expect(queued).toEqual(["sonar-fix:shop:C"]);
-    expect(messages).toEqual(["sweep shop: 3 open issues (2 left out by the issues filter), picked 1, enqueued 1 fix job(s) (0 already queued)"]);
+    expect(messages).toEqual(["sweep shop: 3 open issues (2 left out by the issues filter), picked 1, enqueued 1 fix job(s) (0 already queued, 0 skipped)"]);
     expect(JSON.parse(readFileSync(runLogPath(dataDir), "utf8"))).toMatchObject({ data: { issues: 3, left_out: 2 } });
+  });
+});
+
+describe("issues an earlier night worked on", () => {
+  const KEYS = ["AY-1", "AY-2", "AY-3", "AY-4", "AY-5"];
+  const branchOfKey = (key: string): string => `nightshift/sonar-${key}`;
+
+  interface Earlier {
+    /** Keys whose branch is on the fork. */
+    readonly branches?: readonly string[];
+    readonly prs?: readonly { readonly key: string; readonly state: "open" | "closed" }[];
+    /** The skip file's text; absent means the setting points at a file that does not exist. */
+    readonly skipFile?: string;
+    readonly topIssues?: number;
+    /** Answers instead of the fake GitHub. */
+    readonly githubFetch?: HttpFetch;
+  }
+
+  /** A sweep of five issues, ranked AY-1 to AY-5 by line, against what an earlier night left behind. */
+  function sweep(earlier: Earlier) {
+    const dataDir = tempDir();
+    const issues = KEYS.map((key, i) => rawIssue(key, PROJECT, "BUG", "MAJOR", i + 1));
+    const sonar = fakeSonar({ projectKey: PROJECT, issues, gates: ["OK"], fork: "", branchOf: () => undefined });
+    const github = fakeGitHub("acme/shop", () => (earlier.branches ?? []).map(branchOfKey));
+    for (const [i, pr] of (earlier.prs ?? []).entries()) {
+      github.prs.push({ number: i + 7, head: branchOfKey(pr.key), base: "main", title: "t", state: pr.state, comments: [] });
+    }
+    const skipIssuesFile = join(dataDir, "skip-issues.txt");
+    if (earlier.skipFile !== undefined) writeFileSync(skipIssuesFile, earlier.skipFile);
+    const parsed = parseNightshiftConfig({
+      repos: [{ name: "shop", fork: "acme/shop", sonarProjectKey: PROJECT, testCommand: "true", defaultBranch: "main" }],
+      sonar_fix: { top_issues: earlier.topIssues ?? 5 },
+    });
+    const messages: string[] = [];
+    const queued: string[] = [];
+    const steps = sonarSweepSteps(sweepJob("shop", "2026-12-19"), {
+      config: { ...parsed, sonarFix: { ...parsed.sonarFix, skipIssuesFile } },
+      dataDir,
+      sonar: () => createSonarClient({ http: createSonarHttp({ baseUrl: "https://sonarcloud.io", token: "t", organization: "acme" }, sonar.fetch), organization: "acme" }),
+      github: () => createGitHubClient({ token: "gh", allowedTargets: [{ repo: "acme/shop", base: "main" }] }, earlier.githubFetch ?? github.fetch),
+      githubToken: () => undefined,
+      budget: openTirionBudget({ maxRuns: 1, dir: join(dataDir, "budget"), now: Date.now() }),
+      enqueue: (job) => {
+        queued.push(job.step_id.replace("sonar-fix:shop:", ""));
+        return { deduped: false };
+      },
+      log: (m) => void messages.push(m),
+    });
+    const run = async () => await steps[0]?.run({ stepId: "sweep", idempotencyKey: "k" });
+    const skips = () => messages.filter((m) => m.startsWith("skip "));
+    return { run, queued, messages, skips, github };
+  }
+
+  it.each([
+    ["an open PR", [{ key: "AY-1", state: "open" as const }], "PR #7"],
+    ["a closed PR", [{ key: "AY-1", state: "closed" as const }], "PR #7"],
+    ["a closed PR and a newer open one", [{ key: "AY-1", state: "closed" as const }, { key: "AY-1", state: "open" as const }], "PR #8"],
+    ["no PR", [], "no PR"],
+  ])("skips an issue whose branch is on the fork with %s, only reading from GitHub", async (_name, prs, label) => {
+    const s = sweep({ branches: ["AY-1"], prs });
+    await s.run();
+    expect(s.queued).toEqual(["AY-2", "AY-3", "AY-4", "AY-5"]);
+    expect(s.skips()).toEqual([`skip AY-1: branch already on the fork (${label})`]);
+    expect(s.messages).toContain("sweep shop: 5 open issues, picked 4, enqueued 4 fix job(s) (0 already queued, 1 skipped)");
+    expect(s.github.calls.every((c) => c.method === "GET")).toBe(true);
+  });
+
+  it("does not mistake a longer branch name for the issue's own", async () => {
+    const s = sweep({ branches: ["AY-10"] });
+    await s.run();
+    expect(s.queued).toEqual(KEYS);
+    expect(s.skips()).toEqual([]);
+  });
+
+  it("skips a key in the skip file without asking GitHub about it", async () => {
+    const s = sweep({ skipFile: "# left for me\n\nAY-2\n" });
+    await s.run();
+    expect(s.queued).toEqual(["AY-1", "AY-3", "AY-4", "AY-5"]);
+    expect(s.skips()).toEqual(["skip AY-2: in skip file"]);
+    expect(s.github.calls.some((c) => c.path.includes("AY-2"))).toBe(false);
+  });
+
+  it("skips nothing from a skip file that does not exist", async () => {
+    const s = sweep({});
+    await s.run();
+    expect(s.queued).toEqual(KEYS);
+    expect(s.skips()).toEqual([]);
+  });
+
+  it("goes down the list until top_issues new ones are picked", async () => {
+    const s = sweep({ topIssues: 2, branches: ["AY-1", "AY-3"], skipFile: "AY-2\n" });
+    await s.run();
+    expect(s.queued).toEqual(["AY-4", "AY-5"]);
+    expect(s.skips()).toEqual(["skip AY-1: branch already on the fork (no PR)", "skip AY-2: in skip file", "skip AY-3: branch already on the fork (no PR)"]);
+    expect(s.messages).toContain("sweep shop: 5 open issues, picked 2, enqueued 2 fix job(s) (0 already queued, 3 skipped)");
+  });
+
+  it.each([
+    ["the network is down", async () => Promise.reject(new Error("fetch failed")), "fetch failed"],
+    ["the rate limit is hit", async () => ({ status: 403, ok: false, text: async () => '{"message":"API rate limit exceeded"}' }), "answered 403: API rate limit exceeded"],
+    ["the fork cannot be seen", async () => ({ status: 404, ok: false, text: async () => '{"message":"Not Found"}' }), "answered 404: Not Found"],
+  ])("fails the sweep and queues nothing when %s", async (_name, githubFetch: HttpFetch, error) => {
+    const s = sweep({ githubFetch });
+    await expect(s.run()).rejects.toThrow(error);
+    expect(s.queued).toEqual([]);
+  });
+
+  it("queues nothing when a check fails after others have passed", async () => {
+    let calls = 0;
+    const s = sweep({
+      githubFetch: async () => (++calls <= 2 ? { status: 200, ok: true, text: async () => "[]" } : { status: 502, ok: false, text: async () => "" }),
+    });
+    await expect(s.run()).rejects.toThrow("answered 502");
+    expect(s.queued).toEqual([]);
   });
 });
 
@@ -288,7 +415,8 @@ describe("a restart in the middle of a step", () => {
     if (step === "fix-0") {
       // the re-run started from the round's base commit: one fix commit on the branch, not two
       expect(s.messages.some((m) => m.includes("fix-0: compensated"))).toBe(true);
-      expect(readFileSync(join(s.dataDir, "worktrees", "sonar-fix_shop_AY-bug-1", "README.md"), "utf8").match(/edited by fake tirion/g)).toHaveLength(1);
+      // the worktree is gone by now, so read the pushed branch
+      expect((await git(s.fork, ["show", `${BRANCH}:README.md`])).match(/edited by fake tirion/g)).toHaveLength(1);
     }
   }, 40_000);
 });
@@ -312,6 +440,8 @@ describe("the spend budget", () => {
     expect(outcomes[1]).toMatchObject({ reason: "fix-1: spend budget reached (1/1 tirion runs tonight, " + s.budget.night + ")" });
     expect(s.fixJobs()[0]).toMatchObject({ state: "queued", attempts: 0, notBefore: nextNightStart(Date.now()) });
     expect(s.runLog().at(-1)).toMatchObject({ step: "fix-1", outcome: "parked" });
+    // it will run again, so it keeps its worktree
+    expect(existsSync(join(s.dataDir, "worktrees", "sonar-fix_shop_AY-bug-1", ".git"))).toBe(true);
   }, 30_000);
 });
 
@@ -445,10 +575,10 @@ describe("fixJob and sweepJob", () => {
     expect(fixJob("shop", issue)).toEqual({ type: SONAR_FIX_TYPE, repo: "shop", step_id: "sonar-fix:shop:K/1", payload: { issue: { key: "K/1", rule: "r", message: "m", component: "p:a.ts", path: "a.ts", impacts: [] } } });
   });
 
-  it("the data dir keeps one worktree per job", async () => {
+  it("the data dir keeps no worktree of a finished job", async () => {
     const s = setup({ gates: ["OK"] });
     await s.drain();
-    expect(readdirSync(join(s.dataDir, "worktrees"))).toEqual(["sonar-fix_shop_AY-bug-1"]);
+    expect(readdirSync(join(s.dataDir, "worktrees"))).toEqual([]);
   }, 30_000);
 });
 
@@ -683,6 +813,8 @@ describe("monorepo gatekeeper features", () => {
     expect(outcomes.some((o) => o.kind === "held" && o.reason.includes("in-flight PR cap reached (2/2"))).toBe(true);
     expect(github.prs).toHaveLength(4);
     expect(inFlight.count("shop", queue)).toBe(0);
+    // jobs that waited kept their worktree until they were over; now none is left
+    expect(readdirSync(join(dataDir, "worktrees"))).toEqual([]);
   }, 30_000);
 
   it('reports a gate wait timeout honestly as "gate never answered", not as a failure of the fix', async () => {
@@ -780,5 +912,189 @@ describe("monorepo gatekeeper features", () => {
     const report = await generateReport({ dataDir, timeZone: "UTC", now: clock });
     expect(report.details).toContain("gate never answered");
     expect(report.main).not.toContain("_A rough night, honestly.");
+  }, 30_000);
+});
+
+describe("worktree cleanup", () => {
+  const WORKTREE = "sonar-fix_shop_AY-bug-1";
+  const worktreePath = (dataDir: string): string => join(dataDir, "worktrees", WORKTREE);
+
+  it.each([
+    ["passed", { gates: ["OK"] as const }, "passed"],
+    ["rejected by gate", { gates: ["ERROR"] as const, maxRepairRounds: 1 }, "rejected by gate"],
+    ["tests failing", { gates: ["OK"] as const, testCommand: "exit 3", maxRepairRounds: 1 }, "tests failing"],
+  ])("removes the worktree of a job that ends %s, keeping its branch and the base clone", async (_name, scenario, result) => {
+    const s = setup(scenario);
+    await s.drain();
+    expect(s.done()).toEqual([expect.objectContaining({ outcome: result })]);
+    expect(readdirSync(join(s.dataDir, "worktrees"))).toEqual([]);
+    expect(existsSync(join(s.dataDir, "repos", "shop", ".git"))).toBe(true);
+    // the worktree is unregistered, not just deleted
+    expect(await git(join(s.dataDir, "repos", "shop"), ["worktree", "list", "--porcelain"])).not.toContain(WORKTREE);
+    if (result !== "tests failing") expect(branchSha(s.fork, BRANCH)).toBeDefined();
+    expect(await git(join(s.dataDir, "repos", "shop"), ["branch", "--list", BRANCH])).toContain(BRANCH);
+  }, 30_000);
+
+  it("removes the worktree of a job that fails for good, after its branch was pushed", async () => {
+    const s = setup({ gates: ["OK"], githubFails: true });
+    const outcomes = await s.drain();
+    expect(outcomes.map((o) => o.kind)).toEqual(["done", "failed"]);
+    expect(s.fixJobs()[0]?.state).not.toBe("queued");
+    expect(branchSha(s.fork, BRANCH)).toBeDefined();
+    expect(readdirSync(join(s.dataDir, "worktrees"))).toEqual([]);
+  }, 30_000);
+
+  it("removes it once, through the git helper, with the clone, the worktrees root and the worktree", async () => {
+    const calls: string[][] = [];
+    const s = setup({ gates: ["OK"], removeWorktree: async (...args) => void calls.push(args) });
+    await s.drain();
+    expect(calls).toEqual([[join(s.dataDir, "repos", "shop"), join(s.dataDir, "worktrees"), worktreePath(s.dataDir)]]);
+  }, 30_000);
+
+  it("logs a failed removal and still finishes the job", async () => {
+    const s = setup({
+      gates: ["OK"],
+      removeWorktree: async () => {
+        throw new Error("device busy");
+      },
+    });
+    const outcomes = await s.drain();
+    expect(outcomes.map((o) => o.kind)).toEqual(["done", "done"]);
+    expect(s.done()).toEqual([expect.objectContaining({ outcome: "passed" })]);
+    expect(s.messages).toContain(`job ${FIX_ID}: could not remove its worktree, carrying on: device busy`);
+  }, 30_000);
+
+  describe("dropWorktree", () => {
+    it("stays inside data/worktrees whatever the job id, and a missing worktree or clone is not an error", async () => {
+      const dataDir = tempDir();
+      const messages: string[] = [];
+      const targets: string[] = [];
+      const deps = { dataDir, log: (m: string) => void messages.push(m), removeWorktree: async (_clone: string, _root: string, target: string) => void targets.push(target) };
+      await dropWorktree(deps, "shop", "../../etc/passwd");
+      expect(targets).toEqual([join(dataDir, "worktrees", ".._.._etc_passwd")]);
+      // the real helper, with no clone and no worktree at all
+      await expect(dropWorktree({ dataDir, log: (m) => void messages.push(m) }, "shop", FIX_ID)).resolves.toBeUndefined();
+      expect(messages).toEqual([]);
+    });
+  });
+
+  describe("dropFinishedWorktrees", () => {
+    const issue = (key: string) => fixJob("shop", { key, rule: "r", message: "m", component: "p:a.ts", path: "a.ts", line: undefined, type: undefined, severity: undefined, impacts: [] });
+    const dirOf = (dataDir: string, key: string): string => join(dataDir, "worktrees", `sonar-fix_shop_${key}`);
+
+    function finishedAndLive() {
+      const dataDir = tempDir();
+      const queue = openJobQueue();
+      const keys = ["DONE", "FAILED", "GONE", "LEASED", "QUEUED"];
+      for (const key of keys) submitJob(queue, issue(key));
+      // sweeps and other kinds are never fix jobs
+      submitJob(queue, sweepJob("shop", "2026-12-19"));
+      const settle = (how: "complete" | "fail" | "keep") => {
+        const lease = queue.lease("w");
+        if (lease === undefined) throw new Error("no lease");
+        if (how === "complete") queue.complete(lease.leaseId, { result: {} });
+        if (how === "fail") queue.fail(lease.leaseId, "boom", { retryable: false });
+      };
+      settle("complete");
+      settle("fail");
+      settle("complete");
+      settle("keep");
+      for (const key of ["DONE", "FAILED", "LEASED", "QUEUED"]) mkdirSync(dirOf(dataDir, key), { recursive: true });
+      return { dataDir, queue };
+    }
+
+    it("removes the worktrees of fix jobs that already finished, and only those", async () => {
+      const { dataDir, queue } = finishedAndLive();
+      expect(Object.fromEntries(queue.list().filter((i) => i.kind === SONAR_FIX_TYPE).map((i) => [i.idempotencyKey, i.state]))).toMatchObject({
+        "sonar-fix:shop:DONE": "done",
+        "sonar-fix:shop:FAILED": "failed",
+        "sonar-fix:shop:GONE": "done",
+        "sonar-fix:shop:LEASED": "leased",
+        "sonar-fix:shop:QUEUED": "queued",
+      });
+      const calls: string[][] = [];
+      const messages: string[] = [];
+      const removed = await dropFinishedWorktrees({ dataDir, log: (m) => void messages.push(m), removeWorktree: async (...args) => void calls.push(args) }, queue.list());
+      expect(removed).toBe(2);
+      expect(calls.map((c) => c[2]).sort()).toEqual([dirOf(dataDir, "DONE"), dirOf(dataDir, "FAILED")]);
+      expect(calls.every((c) => c[0] === join(dataDir, "repos", "shop") && c[1] === join(dataDir, "worktrees"))).toBe(true);
+      expect(messages).toEqual(["removed 2 leftover worktree(s) of finished fix jobs"]);
+    });
+
+    it("carries on when a removal fails", async () => {
+      const { dataDir, queue } = finishedAndLive();
+      const messages: string[] = [];
+      const removed = await dropFinishedWorktrees(
+        {
+          dataDir,
+          log: (m) => void messages.push(m),
+          removeWorktree: async () => {
+            throw new Error("busy");
+          },
+        },
+        queue.list(),
+      );
+      expect(removed).toBe(2);
+      expect(messages.filter((m) => m.includes("could not remove its worktree, carrying on: busy"))).toHaveLength(2);
+    });
+
+    it("does nothing, and says nothing, when no finished job has a worktree", async () => {
+      const messages: string[] = [];
+      expect(await dropFinishedWorktrees({ dataDir: tempDir(), log: (m) => void messages.push(m) }, [])).toBe(0);
+      expect(messages).toEqual([]);
+    });
+  });
+});
+
+describe("low disk", () => {
+  const issue = { key: "K", rule: "r", message: "m", component: "p:a.ts", path: "a.ts", line: undefined, type: undefined, severity: undefined, impacts: [] };
+  const job = fixJob("shop", issue);
+
+  it("holds a fix job that has no worktree yet while less than 10 GiB is free", () => {
+    const dataDir = tempDir();
+    const asked: string[] = [];
+    const admit = diskAdmission(dataDir, (path) => (asked.push(path), 4.5 * GIB));
+    expect(admit(job, 1000)).toEqual({ reason: "low disk: 4.50 GiB free", until: 1000 + LOW_DISK_RETRY_MS });
+    expect(asked).toEqual([dataDir]);
+  });
+
+  it("starts the job at exactly 10 GiB, and never holds sweeps or a job that already has its worktree", () => {
+    const dataDir = tempDir();
+    expect(LOW_DISK_BYTES).toBe(10 * GIB);
+    expect(diskAdmission(dataDir, () => 10 * GIB)(job, 0)).toBeUndefined();
+    expect(diskAdmission(dataDir, () => 0)(sweepJob("shop", "2026-12-19"), 0)).toBeUndefined();
+    mkdirSync(join(dataDir, "worktrees", "sonar-fix_shop_K"), { recursive: true });
+    expect(diskAdmission(dataDir, () => 0)(job, 0)).toBeUndefined();
+  });
+
+  it("does not stop the night when free space cannot be read", () => {
+    expect(
+      diskAdmission(tempDir(), () => {
+        throw new Error("statfs failed");
+      })(job, 0),
+    ).toBeUndefined();
+  });
+
+  it("is checked by the gatekeeper admission before the budget, but a job with an open PR is let through", () => {
+    const dataDir = tempDir();
+    const config = parseNightshiftConfig({ repos: [{ name: "shop", fork: "acme/shop", sonarProjectKey: PROJECT, testCommand: "true", defaultBranch: "main" }] });
+    const budget = openTirionBudget({ maxRuns: 5, dir: join(dataDir, "budget"), now: Date.now() });
+    const inFlight = openInFlightTracker(join(dataDir, "in-flight.json"));
+    const admit = gatekeeperAdmission(budget, inFlight, config, undefined, diskAdmission(dataDir, () => GIB));
+    expect(admit(job, 0)).toMatchObject({ reason: "low disk: 1.00 GiB free" });
+    inFlight.mark("shop", job.step_id);
+    expect(admit(job, 0)).toBeUndefined();
+  });
+
+  it("puts the held job back in the queue untouched, so the worker keeps running", async () => {
+    const s = setup({ gates: ["OK"] });
+    const deps = { ...s.worker(), admit: gatekeeperAdmission(s.budget, openInFlightTracker(join(s.dataDir, "in-flight.json")), parseNightshiftConfig({ repos: [{ name: "shop", fork: "acme/shop", sonarProjectKey: PROJECT, testCommand: "true", defaultBranch: "main" }] }), undefined, diskAdmission(s.dataDir, () => 2 * GIB)) };
+    const outcomes = await s.drain(deps);
+    expect(outcomes.map((o) => o.kind)).toEqual(["done", "held"]);
+    expect(outcomes[1]).toMatchObject({ kind: "held", jobId: FIX_ID, reason: "low disk: 2.00 GiB free" });
+    expect(s.messages.some((m) => m.startsWith(`job ${FIX_ID} held (low disk: 2.00 GiB free)`))).toBe(true);
+    expect(s.fixJobs()[0]).toMatchObject({ state: "queued", attempts: 0 });
+    expect(existsSync(join(s.dataDir, "worktrees"))).toBe(false);
+    expect(s.tirionRuns()).toHaveLength(0);
   }, 30_000);
 });

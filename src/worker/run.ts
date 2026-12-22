@@ -10,6 +10,8 @@ import {
   NIGHT_OVER_REASON,
   SONAR_FIX_TYPE,
   SONAR_SWEEP_TYPE,
+  diskAdmission,
+  dropFinishedWorktrees,
   gatekeeperAdmission,
   nextSweepJob,
   runLogPath,
@@ -41,7 +43,7 @@ export interface WorkerEnv {
   readonly sonarFetch?: SonarFetch;
   readonly githubFetch?: HttpFetch;
   readonly tirionRunner?: TirionRunner;
-  readonly gatekeeper?: Partial<Pick<GatekeeperDeps, "gatePoll" | "sleep" | "testTimeoutMs">>;
+  readonly gatekeeper?: Partial<Pick<GatekeeperDeps, "gatePoll" | "sleep" | "testTimeoutMs" | "freeBytesAt" | "removeWorktree">>;
   readonly now?: () => number;
   /** How an idle worker sleeps. Given together with `now`, the queue runs on that clock too. */
   readonly sleep?: (ms: number) => Promise<void>;
@@ -203,6 +205,8 @@ export async function runWorker(
       ...(args.tirionBin === undefined ? {} : { tirionBin: args.tirionBin }),
       ...(boundaries.tirionRunner === undefined ? {} : { tirionRunner: boundaries.tirionRunner }),
     };
+    // Worktrees of jobs that finished in an earlier (crashed) run: nothing will use them again.
+    await dropFinishedWorktrees(gatekeeper, queue.list());
     const mapDeps: MapDeps = {
       config,
       dataDir: resolve(args.dataDir),
@@ -261,7 +265,7 @@ export async function runWorker(
           now,
           maxLimitWaitMs: config.limits.maxWaitMs,
           fallbackBudget,
-          admit: gatekeeperAdmission(budget, inFlight, config, queue),
+          admit: gatekeeperAdmission(budget, inFlight, config, queue, diskAdmission(gatekeeper.dataDir, gatekeeper.freeBytesAt)),
           onOutcome: (outcome) => {
             if (outcome.kind === "failed" && outcome.jobId.startsWith("sonar-fix:")) {
               inFlight.clear(parseFixJobId(outcome.jobId).repo, outcome.jobId);

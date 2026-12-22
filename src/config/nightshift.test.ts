@@ -1,5 +1,5 @@
 import { existsSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { filterIssues } from "../sonar/issue-filter.js";
@@ -200,6 +200,18 @@ describe("repos, sonar_fix and budget", () => {
     expect(() => parseNightshiftConfig({ budget: [] })).toThrow("budget must be a mapping");
   });
 
+  it("reads sonar_fix.skip_issues_file as a path relative to the directory of nightshift.yaml", () => {
+    expect(DEFAULT_CONFIG.sonarFix.skipIssuesFile).toBeUndefined();
+    expect(parseNightshiftConfig({ sonar_fix: { skip_issues_file: "./skip-issues.txt" } }).sonarFix.skipIssuesFile).toBe("skip-issues.txt");
+    const dir = tempDir();
+    const file = join(dir, "nightshift.yaml");
+    writeFileSync(file, "sonar_fix:\n  skip_issues_file: lists/skip.txt\n");
+    expect(loadNightshiftConfig(file).sonarFix.skipIssuesFile).toBe(join(dir, "lists", "skip.txt"));
+    for (const bad of ["/etc/passwd", "../skip", "", 3]) {
+      expect(() => parseNightshiftConfig({ sonar_fix: { skip_issues_file: bad } })).toThrow("sonar_fix.skip_issues_file must be a path inside the repo");
+    }
+  });
+
   it("parses per-repo docs.files, docs.modules and budget.max_map_runs_per_night (default 20)", () => {
     const cfg = parseNightshiftConfig({
       repos: [{ ...repo, docs: { files: ["./README.md"], modules: ["src/a.ts/"] } }],
@@ -272,7 +284,8 @@ describe("loadNightshiftConfig", () => {
     const cfg = loadNightshiftConfig(REPO_CONFIG);
     expect(cfg.models).toEqual(DEFAULT_CONFIG.models);
     expect(cfg.limits).toEqual(DEFAULT_CONFIG.limits);
-    expect(cfg.sonarFix).toEqual(DEFAULT_CONFIG.sonarFix);
+    expect(cfg.sonarFix).toEqual({ ...DEFAULT_CONFIG.sonarFix, skipIssuesFile: join(dirname(REPO_CONFIG), "skip-issues.txt") });
+    expect(DEFAULT_CONFIG.sonarFix.skipIssuesFile).toBeUndefined();
     expect(cfg.budget).toEqual(DEFAULT_CONFIG.budget);
     const actual = repoNamed(cfg, "actual");
     expect(actual).toMatchObject({

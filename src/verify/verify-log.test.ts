@@ -5,8 +5,12 @@ import { GENESIS_HASH, appendRunLog, canonicalJson, computeRunLogHash, lastRunLo
 import { runLogPath } from "../gatekeeper/sonar-fix.js";
 import { tempDir } from "../test-helpers.js";
 import { parseWorkerArgs } from "../worker/args.js";
+import { durableRunsPath } from "../worker/durable.js";
 import { runWorker } from "../worker/run.js";
-import { parseVerifyLogArgs, verifyNightStores } from "./verify-log.js";
+import { parseVerifyLogArgs, verifyNightStores, type VerifyLogOptions } from "./verify-log.js";
+
+/** `verifyNightStores` with the run store inside `dataDir`, so no test reads the checkout's own `.omega/`. */
+const verify = (options: VerifyLogOptions) => verifyNightStores({ runStorePath: durableRunsPath(options.dataDir), ...options });
 
 describe("hash-chained run-log", () => {
   it("chains every appended line from GENESIS_HASH and verifies a 6h+ log", () => {
@@ -140,26 +144,26 @@ describe("verifyNightStores", () => {
       },
     });
 
-    const ok = await verifyNightStores({ dataDir });
+    const ok = await verify({ dataDir });
     expect(ok.ok).toBe(true);
     expect(ok.checks.every((c) => c.ok)).toBe(true);
     expect(ok.report).toContain("PASS: verified 6 store(s)");
 
     // Fails when 6h not met if we require 100h
-    const tooShort = await verifyNightStores({ dataDir, minDurationMs: 100 * 3_600_000 });
+    const tooShort = await verify({ dataDir, minDurationMs: 100 * 3_600_000 });
     expect(tooShort.ok).toBe(false);
     expect(tooShort.report).toContain("FAIL [run-log]");
 
     // Fails when work-queue is tampered with a corrupt line
     appendFileSync(join(dataDir, "queue.jsonl"), "{corrupt\n");
-    const badQueue = await verifyNightStores({ dataDir });
+    const badQueue = await verify({ dataDir });
     expect(badQueue.ok).toBe(false);
     expect(badQueue.report).toContain("FAIL [work-queue]");
 
     // Fails when run-log is modified
     const logContent = readFileSync(runLogPath(dataDir), "utf8").replace("demo-1", "demo-2");
     writeFileSync(runLogPath(dataDir), logContent);
-    const badLog = await verifyNightStores({ dataDir });
+    const badLog = await verify({ dataDir });
     expect(badLog.ok).toBe(false);
     expect(badLog.report).toContain("FAIL [run-log]");
 
@@ -169,7 +173,7 @@ describe("verifyNightStores", () => {
     rmSync(join(dataDir, "durable-runs.json"));
     rmSync(join(dataDir, "omega-trace.jsonl"));
     writeFileSync(join(dataDir, "queue.jsonl"), "");
-    const manyBad = await verifyNightStores({ dataDir });
+    const manyBad = await verify({ dataDir });
     expect(manyBad.ok).toBe(false);
     expect(manyBad.report).toContain("FAIL [omega-durable-runs]");
     expect(manyBad.report).toContain("FAIL [work-queue]");
@@ -183,7 +187,7 @@ describe("verifyNightStores", () => {
     writeFileSync(join(dataDir, "journal.jsonl"), "\n");
     writeFileSync(join(dataDir, "omega-trace.jsonl"), "\n");
     writeFileSync(join(dataDir, "durable-runs.json"), "[]\n");
-    const extraBad = await verifyNightStores({ dataDir });
+    const extraBad = await verify({ dataDir });
     expect(extraBad.ok).toBe(false);
     expect(extraBad.report).toContain("FAIL [omega-durable-runs]");
     expect(extraBad.report).toContain("line 1 is not a JSON object");
@@ -194,9 +198,27 @@ describe("verifyNightStores", () => {
     // A fresh unencrypted empty store reports 0 durable runs
     const emptyDir = tempDir();
     writeFileSync(join(emptyDir, "durable-runs.json"), "[]\n");
-    const emptyStoreRes = await verifyNightStores({ dataDir: emptyDir });
+    const emptyStoreRes = await verify({ dataDir: emptyDir });
     expect(emptyStoreRes.report).toContain("store contains 0 durable runs");
   }, 30_000);
+
+  it("without --run-store, reads the data dir's store first, then .omega/runs.json under the working directory", async () => {
+    const cwd = process.cwd();
+    const dataDir = tempDir();
+    // a temp working directory: this is the one test that leaves the run store to the default
+    process.chdir(tempDir());
+    try {
+      const storeChecked = async () => (await verifyNightStores({ dataDir })).checks.find((c) => c.store === "omega-durable-runs")?.path;
+      expect(await storeChecked()).toBe(durableRunsPath(dataDir));
+      mkdirSync(".omega");
+      writeFileSync(join(".omega", "runs.json"), "[]\n");
+      expect(await storeChecked()).toBe(join(".omega", "runs.json"));
+      writeFileSync(durableRunsPath(dataDir), "[]\n");
+      expect(await storeChecked()).toBe(durableRunsPath(dataDir));
+    } finally {
+      process.chdir(cwd);
+    }
+  });
 
   it("parses CLI args", () => {
     expect(parseVerifyLogArgs(["--data", "/d"])).toEqual({ dataDir: "/d", minHours: 6 });

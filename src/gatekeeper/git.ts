@@ -355,6 +355,17 @@ export async function ensureWorktree(clonePath: string, worktreePath: string, br
   return { created: true };
 }
 
+/**
+ * Removes a job's worktree, node_modules and all, then prunes; the branch and the clone stay. A worktree
+ * that is already gone is not an error. Refuses any path that is not a direct child of `worktreesRoot`.
+ */
+export async function removeWorktree(clonePath: string, worktreesRoot: string, worktreePath: string): Promise<void> {
+  const target = resolve(worktreePath);
+  if (dirname(target) !== resolve(worktreesRoot)) throw new Error(`refusing to remove ${target}: not a directory directly under ${resolve(worktreesRoot)}`);
+  if (existsSync(target)) await git(clonePath, ["worktree", "remove", "--force", target]);
+  if (existsSync(join(clonePath, ".git"))) await git(clonePath, ["worktree", "prune"]);
+}
+
 export const headSha = (worktree: string): Promise<string> => git(worktree, ["rev-parse", "HEAD"]);
 
 /** Commits every change in the worktree; returns false when there was nothing to commit. */
