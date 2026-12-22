@@ -14,6 +14,8 @@ export interface RenderOptions {
   readonly now: number;
   /** One line from a model, shown labelled; the report is complete without it. */
   readonly opener?: string;
+  /** Final SHA-256 chain hash of `run-log.jsonl`, shown under Run facts for verification. */
+  readonly runLogHash?: string;
 }
 
 export interface MorningReport {
@@ -274,7 +276,7 @@ const cell = (value: string | number | undefined): string => {
   return short.replaceAll("|", "\\|");
 };
 
-function details(facts: NightFacts, events: readonly Timed[], wrong: readonly string[], tz: string): string {
+function details(facts: NightFacts, events: readonly Timed[], wrong: readonly string[], tz: string, runLogHash?: string): string {
   const t = (ms: number | undefined) => (ms === undefined ? "—" : `${formatDay(ms, tz)} ${formatClock(ms, tz)}`);
   const out: string[] = ["## Details", ""];
   out.push("### Fix jobs", "");
@@ -329,6 +331,13 @@ function details(facts: NightFacts, events: readonly Timed[], wrong: readonly st
     out.push(`- SonarQube sweep of ${sweep.repo} at ${formatClock(sweep.at, tz)}: ${sweep.openIssues ?? "?"} open issues, picked ${sweep.picked ?? "?"}`);
   }
   out.push(`- Run log: ${plural(facts.lines, "line")} read, ${facts.unreadable} unreadable`);
+  if (runLogHash !== undefined) out.push(`- Run log hash (SHA-256): \`${runLogHash}\``);
+  if (facts.manifest !== undefined) {
+    const parts = [`Node ${facts.manifest.nodeVersion}`];
+    if (facts.manifest.omegaVersion !== null) parts.push(`omega-core ${facts.manifest.omegaVersion}`);
+    if (facts.manifest.configHash !== null) parts.push(`config \`${facts.manifest.configHash.slice(0, 12)}\``);
+    out.push(`- Run manifest: ${parts.join(", ")}`);
+  }
   out.push("", "Every fact here comes from `run-log.jsonl` by plain code. Only a line marked (AI-written) comes from a model.");
   return out.join("\n");
 }
@@ -369,6 +378,6 @@ export function renderReport(facts: NightFacts, options: RenderOptions): Morning
     "",
     "— your night shift",
   ].join("\n");
-  const detailText = details(facts, events, wrong, tz);
+  const detailText = details(facts, events, wrong, tz, options.runLogHash);
   return { date, main, details: detailText, markdown: `${main}\n\n---\n\n${detailText}\n` };
 }

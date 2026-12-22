@@ -505,6 +505,9 @@ describe("worker run log", () => {
     expect(writtenJson["runLogHash"]).toMatch(/^[0-9a-f]{64}$/);
     const jsonFacts = writtenJson["facts"] as Record<string, unknown>;
     expect(jsonFacts["manifest"]).toMatchObject({ nodeVersion: process.version });
+    const writtenMd = readFileSync(reportPath(dataDir, date), "utf8");
+    expect(writtenMd).toContain(`Run log hash (SHA-256): \`${writtenJson["runLogHash"]}\``);
+    expect(writtenMd).toContain(`Run manifest: Node ${process.version}`);
   }, 30_000);
 
   it("a worker that stops on an error signs off with it, so the report can admit it", async () => {

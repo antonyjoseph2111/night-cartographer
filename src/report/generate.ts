@@ -166,7 +166,12 @@ export async function generateReport(options: GenerateOptions): Promise<Generate
   const runLogHash = lastRunLogHash(logFile);
   const facts = nightFacts(lines, { unreadable, ...(options.night === undefined ? {} : { night: options.night }) });
   const opener = options.opener === undefined ? undefined : await options.opener(facts);
-  const report = renderReport(facts, { timeZone: options.timeZone, now: options.now, ...(opener === undefined ? {} : { opener }) });
+  const report = renderReport(facts, {
+    timeZone: options.timeZone,
+    now: options.now,
+    runLogHash,
+    ...(opener === undefined ? {} : { opener }),
+  });
   const json = toMorningReportJson(facts, {
     date: report.date,
     timeZone: options.timeZone,

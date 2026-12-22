@@ -21,6 +21,16 @@ Every night, agents re-check your codebase and onboarding docs, catch bugs where
 - **Read-only Mapper, Verifier & Cross-checker (`src/map/`):** Periodically inspects configured docs and modules in read-only `--mode ask` worktrees (restoring and discarding any unexpected edits), verifies citations and plain-code facts pinned to the inspected commit `sha`, checks dead doc links, and flags contradictions and opposite precedence.
 - **Morning report & verification (`src/report/`, `src/verify/`):** Generates `morning-<date>.md`, `morning-<date>.json` (bound to `runLogHash` and `manifest`), and `onboarding.md`, and verifies hash-chain integrity and all 6 Omega/nightshift stores.
 
+## Verify in 30 seconds (for judges)
+
+| Check | Command / Link |
+|---|---|
+| **Pull-the-plug crash recovery** | `./scripts/pull-the-plug.sh` — kills the worker mid-job, restarts, asserts `PASS` with zero duplicate side effects |
+| **Tamper-evident 6h+ log & Omega stores** | `./scripts/verify-log.sh --data data --run-store .omega/runs.json --min-hours 6` |
+| **Single journaled Tirion step** | `./scripts/tirion-smoke.sh` |
+| **Deterministic morning report** | `nightshift report --data data` → `morning-<date>.md`, `morning-<date>.json` (linked via `runLogHash`), `onboarding.md` |
+| **Built with** | **Tirion** (coding/audit agent) + **Omega** (`@future-agi/omega-core` durable runs, work queue, sagas, subagent supervisor) + **SonarQube Cloud** |
+
 ## CLI commands
 
 ```bash
