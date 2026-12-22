@@ -1,5 +1,5 @@
 import { existsSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { filterIssues } from "../sonar/issue-filter.js";
@@ -284,7 +284,8 @@ describe("loadNightshiftConfig", () => {
     const cfg = loadNightshiftConfig(REPO_CONFIG);
     expect(cfg.models).toEqual(DEFAULT_CONFIG.models);
     expect(cfg.limits).toEqual(DEFAULT_CONFIG.limits);
-    expect(cfg.sonarFix).toEqual(DEFAULT_CONFIG.sonarFix);
+    expect(cfg.sonarFix).toEqual({ ...DEFAULT_CONFIG.sonarFix, skipIssuesFile: join(dirname(REPO_CONFIG), "skip-issues.txt") });
+    expect(DEFAULT_CONFIG.sonarFix.skipIssuesFile).toBeUndefined();
     expect(cfg.budget).toEqual(DEFAULT_CONFIG.budget);
     const actual = repoNamed(cfg, "actual");
     expect(actual).toMatchObject({

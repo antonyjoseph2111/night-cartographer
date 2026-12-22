@@ -94,7 +94,7 @@ sonar_fix:
   # Optional: issue keys no sweep picks (for example ones left for you to decide), one per line;
   # `#` starts a comment line. A path relative to this file. Issues with a branch on the fork are
   # skipped without being listed.
-  # skip_issues_file: skip-issues.txt
+  skip_issues_file: skip-issues.txt
 
 # Spend budget: Tirion runs (fixes and repairs) allowed per night. Once reached, no new fix job starts.
 budget:
