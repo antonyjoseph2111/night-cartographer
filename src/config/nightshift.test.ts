@@ -284,12 +284,12 @@ describe("loadNightshiftConfig", () => {
     const cfg = loadNightshiftConfig(REPO_CONFIG);
     expect(cfg.models).toEqual({
       agents: {
-        fixer: { profile: "openrouter", model: "anthropic/claude-sonnet-5.5" },
-        mapper: { profile: "openrouter", model: "anthropic/claude-haiku-5.5" },
-        verifier: { profile: "openrouter", model: "anthropic/claude-sonnet-5.5" },
-        reporter: { profile: "openrouter", model: "anthropic/claude-haiku-5.5" },
+        fixer: { profile: "openrouter", model: "z-ai/glm-5.3:free" },
+        mapper: { profile: "openrouter", model: "nvidia/nemotron-3.5-lightning:free" },
+        verifier: { profile: "openrouter", model: "z-ai/glm-5.3:free" },
+        reporter: { profile: "openrouter", model: "nvidia/nemotron-3.5-lightning:free" },
       },
-      fallback: { profile: "openrouter", model: "google/gemini-3.8-flash" },
+      fallback: { profile: "openrouter", model: "nvidia/nemotron-3-ultra-550b-a55b:free" },
     });
     expect(cfg.limits).toEqual(DEFAULT_CONFIG.limits);
     expect(cfg.sonarFix).toEqual({ ...DEFAULT_CONFIG.sonarFix, skipIssuesFile: join(dirname(REPO_CONFIG), "skip-issues.txt") });
