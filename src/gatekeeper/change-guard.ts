@@ -45,7 +45,7 @@ export function guardRules(exclude: readonly string[]): string {
     "- adds, edits or deletes anything under `.github/`, any lockfile, or SonarQube config;",
     "- adds a `NOSONAR`, `eslint-disable`, `oxlint-disable`, `biome-ignore`, `@ts-ignore` or `@ts-nocheck`",
     "  comment, or a `@ts-expect-error` outside test files;",
-    "- deletes or renames a test, or skips one (`.skip`, `.todo`, `.only`, `xit` and the like).",
+    "- deletes or renames a test, skips one (`.skip`, `.todo`, `.only`, `xit` and the like), or removes assertions (`expect(...)`, `assert(...)`).",
   ].join("\n");
 }
 
@@ -180,18 +180,47 @@ function suppressionReasons(files: readonly FileChange[]): string[] {
   });
 }
 
+const ASSERTION_CALL = /(?<![\w$.])(?:expect(?:\.soft)?|assert(?:\.[A-Za-z]+)?)\s*\(/g;
+
+/** Counts `expect(...)` / `assert(...)` / `assert.<method>(...)` calls outside whole-line comments. */
+export function countAssertions(source: string): number {
+  return [...withoutComments(source).matchAll(ASSERTION_CALL)].length;
+}
+
+/** Rejects any edit, deletion, or replacement of a locked regression/proof test file. */
+export function proofTestViolations(files: readonly FileChange[], lockedPaths: readonly string[]): string[] {
+  const locked = new Set(lockedPaths.map((p) => p.replace(/^\.\//, "")));
+  return files
+    .filter(({ path }) => locked.has(path.replace(/^\.\//, "")))
+    .map(({ path }) => `${path}: locked proof test must not be modified`);
+}
+
 function testReasons(files: readonly FileChange[]): string[] {
-  const parsed = files.map((file) => ({ file, before: findTests(file.before ?? ""), after: findTests(file.after ?? "") }));
+  const parsed = files.map((file) => ({
+    file,
+    before: findTests(file.before ?? ""),
+    after: findTests(file.after ?? ""),
+    beforeAssertions: holdsTests(file.path) ? countAssertions(file.before ?? "") : 0,
+    afterAssertions: holdsTests(file.path) ? countAssertions(file.after ?? "") : 0,
+  }));
   const stillThere = pool(parsed.flatMap(({ after }) => after.cases));
   const wasSkipped = pool(parsed.flatMap(({ before }) => before.skips));
-  return parsed.flatMap(({ file, before, after }) => {
+  const totalBeforeAssertions = parsed.reduce((sum, entry) => sum + entry.beforeAssertions, 0);
+  const totalAfterAssertions = parsed.reduce((sum, entry) => sum + entry.afterAssertions, 0);
+  const assertionsDropped = totalAfterAssertions < totalBeforeAssertions;
+  return parsed.flatMap(({ file, before, after, beforeAssertions, afterAssertions }) => {
     const gone = before.cases.filter((title) => !stillThere(title));
     const newSkips = after.skips.filter((skip) => !wasSkipped(skip));
     // A deleted file is fine only when all of its tests moved to another one.
     const fileGone = file.status === "D" && isTestIssuePath(file.path) && (before.cases.length === 0 || gone.length > 0);
+    const removedAssertions =
+      assertionsDropped && !fileGone && afterAssertions < beforeAssertions
+        ? [`${file.path}: removes ${beforeAssertions - afterAssertions} assertion(s) (${beforeAssertions} -> ${afterAssertions})`]
+        : [];
     return [
       ...(fileGone ? [`${file.path}: deletes this test file`] : gone.map((title) => `${file.path}: deletes or renames the test ${JSON.stringify(title)}`)),
       ...newSkips.map((skip) => `${file.path}: newly skips tests with ${skip}`),
+      ...removedAssertions,
     ];
   });
 }

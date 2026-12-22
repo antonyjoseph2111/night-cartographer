@@ -175,6 +175,12 @@ export interface MorningReportFactsJson {
   readonly holds: readonly MorningReportHoldJson[];
   readonly otherJobs: readonly MorningReportOtherJobJson[];
   readonly claims: MorningReportClaimsJson;
+  readonly manifest: {
+    readonly nodeVersion: string;
+    readonly configHash: string | null;
+    readonly omegaVersion: string | null;
+    readonly repos: readonly { readonly name: string; readonly fork: string; readonly base: string }[];
+  } | null;
   readonly lines: number;
   readonly unreadable: number;
 }
@@ -185,6 +191,8 @@ export interface MorningReportJson {
   readonly timeZone: string;
   readonly generatedAt: string;
   readonly opener: string | null;
+  /** Final SHA-256 hash of `run-log.jsonl` when the report was generated, linking the report to the ledger. */
+  readonly runLogHash: string | null;
   readonly facts: MorningReportFactsJson;
 }
 
@@ -361,6 +369,7 @@ export interface MorningReportJsonOptions {
   readonly timeZone: string;
   readonly now: number;
   readonly opener?: string;
+  readonly runLogHash?: string;
 }
 
 /** Pure projection of `NightFacts` into the documented `nightshift.morning-report/v1` JSON document. */
@@ -372,6 +381,7 @@ export function toMorningReportJson(facts: NightFacts, options: MorningReportJso
     timeZone: options.timeZone,
     generatedAt: new Date(options.now).toISOString(),
     opener: strOrNull(options.opener),
+    runLogHash: strOrNull(options.runLogHash),
     facts: {
       night: strOrNull(facts.night),
       start: numOrNull(facts.start),
@@ -393,6 +403,15 @@ export function toMorningReportJson(facts: NightFacts, options: MorningReportJso
       holds: facts.holds.map(serializeHold),
       otherJobs: facts.otherJobs.map(serializeOtherJob),
       claims: serializeClaims(facts.claims),
+      manifest:
+        facts.manifest === undefined
+          ? null
+          : {
+              nodeVersion: facts.manifest.nodeVersion,
+              configHash: facts.manifest.configHash,
+              omegaVersion: facts.manifest.omegaVersion,
+              repos: facts.manifest.repos.map((r) => ({ name: r.name, fork: r.fork, base: r.base })),
+            },
       lines: facts.lines,
       unreadable: facts.unreadable,
     },

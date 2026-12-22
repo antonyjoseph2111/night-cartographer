@@ -1,7 +1,7 @@
 import type { OmegaDurableTaskJournalStore, WorkQueue, WorkQueueEvent } from "@future-agi/omega-core";
 import { jobFromItem, type Job } from "../jobs/job.js";
 import { JOB_LEASE_MS } from "../jobs/queue.js";
-import { StepParked, runSaga, type SagaStep } from "../saga/saga.js";
+import { StepParked, runSaga, type SagaStep, type StepContext } from "../saga/saga.js";
 import { heartbeatIntervalMs, startHeartbeat, type HeartbeatTimers } from "./heartbeat.js";
 
 export interface JobContext {
@@ -143,12 +143,14 @@ export async function processNextJob(deps: ProcessDeps): Promise<ProcessOutcome>
   const lease = deps.queue.lease(deps.workerId);
   if (lease === undefined) return { kind: "idle" };
   const jobId = lease.item.idempotencyKey;
+  const now = deps.now ?? Date.now;
   const heartbeat = startHeartbeat(
     deps.queue,
     lease.leaseId,
     deps.heartbeatMs ?? heartbeatIntervalMs(JOB_LEASE_MS),
     deps.log,
     deps.timers,
+    now,
   );
   const fail = (error: string): ProcessOutcome => {
     try {
@@ -159,7 +161,6 @@ export async function processNextJob(deps: ProcessDeps): Promise<ProcessOutcome>
     }
     return { kind: "failed", jobId, error };
   };
-  const now = deps.now ?? Date.now;
   const since = limitedSince(deps.queue.listEvents(), lease.item.id);
   const hold = ({ reason, until }: Hold): ProcessOutcome => {
     const at = now();
@@ -200,10 +201,17 @@ export async function processNextJob(deps: ProcessDeps): Promise<ProcessOutcome>
     const held = deps.admit?.(job, now());
     if (held !== undefined) return hold(held);
     deps.log?.(`job ${jobId} (${job.type}) leased`);
+    const steps: SagaStep[] = handler(job, { now: now(), limitedSince: since }).map((step) => ({
+      ...step,
+      run: async (context: StepContext) => {
+        heartbeat.recordProgress(step.stepId);
+        return step.run(context);
+      },
+    }));
     const { receipt, compensated } = await runSaga({
       taskId: job.step_id,
       epochId: JOB_EPOCH_ID,
-      steps: handler(job, { now: now(), limitedSince: since }),
+      steps,
       journal: deps.journal,
     });
     if (receipt.status !== "succeeded") {

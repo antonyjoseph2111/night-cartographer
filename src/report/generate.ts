@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describeModel, type ModelChoice } from "../config/nightshift.js";
-import { readRunLog } from "../gatekeeper/run-log.js";
+import { lastRunLogHash, readRunLog } from "../gatekeeper/run-log.js";
 import { runLogPath } from "../gatekeeper/sonar-fix.js";
 import { onboardingMarkdown } from "../map/facts.js";
 import { pidFilePath } from "../tirion/process-group.js";
@@ -161,7 +161,9 @@ export interface GeneratedReport extends MorningReport {
 /** Reads the stored run log, writes the morning report (markdown + JSON), and posts its main part to Discord when configured. */
 export async function generateReport(options: GenerateOptions): Promise<GeneratedReport> {
   const log = options.log ?? (() => undefined);
-  const { lines, unreadable } = readRunLog(runLogPath(options.dataDir));
+  const logFile = runLogPath(options.dataDir);
+  const { lines, unreadable } = readRunLog(logFile);
+  const runLogHash = lastRunLogHash(logFile);
   const facts = nightFacts(lines, { unreadable, ...(options.night === undefined ? {} : { night: options.night }) });
   const opener = options.opener === undefined ? undefined : await options.opener(facts);
   const report = renderReport(facts, { timeZone: options.timeZone, now: options.now, ...(opener === undefined ? {} : { opener }) });
@@ -169,6 +171,7 @@ export async function generateReport(options: GenerateOptions): Promise<Generate
     date: report.date,
     timeZone: options.timeZone,
     now: options.now,
+    runLogHash,
     ...(opener === undefined ? {} : { opener }),
   });
   const path = reportPath(options.dataDir, report.date);

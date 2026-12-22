@@ -494,13 +494,17 @@ describe("worker run log", () => {
     await runWorker(args, () => undefined, { env: {} });
     const { lines } = readRunLog(runLogPath(dataDir));
     expect(lines.map((l) => (l.kind === "durable-run" ? `${l.kind}:${l.status}` : l.kind))).toEqual([
-      "worker-start", "durable-run:queued", "job-outcome", "durable-run:succeeded", "worker-end",
+      "worker-start", "run-manifest", "durable-run:queued", "job-outcome", "durable-run:succeeded", "worker-end",
     ]);
     const facts = nightFacts(lines);
     expect(facts.otherJobs).toEqual([{ jobId: "demo-1", outcome: "done", error: undefined }]);
     expect(facts.ending).toBe("clean");
     const date = renderReport(facts, { timeZone: "UTC", now: NOW }).date;
     expect(readFileSync(reportPath(dataDir, date), "utf8")).toContain("Also ran 1 other job.");
+    const writtenJson = JSON.parse(readFileSync(join(dataDir, "reports", `morning-${date}.json`), "utf8")) as Record<string, unknown>;
+    expect(writtenJson["runLogHash"]).toMatch(/^[0-9a-f]{64}$/);
+    const jsonFacts = writtenJson["facts"] as Record<string, unknown>;
+    expect(jsonFacts["manifest"]).toMatchObject({ nodeVersion: process.version });
   }, 30_000);
 
   it("a worker that stops on an error signs off with it, so the report can admit it", async () => {

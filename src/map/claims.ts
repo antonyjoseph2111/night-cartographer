@@ -30,6 +30,8 @@ export interface CheckedClaim extends Claim {
   readonly evidence?: string;
   /** The line the Verifier disproved it with. */
   readonly evidenceQuote?: string;
+  /** Git commit SHA of the checkout the claim was verified against. */
+  readonly commit?: string;
 }
 
 export type Citation = Pick<Claim, "file" | "line" | "quote">;

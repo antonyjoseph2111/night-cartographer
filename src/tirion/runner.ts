@@ -34,8 +34,24 @@ export interface TirionRun extends GroupRun {
 
 export type TirionRunner = (invocation: TirionInvocation) => Promise<TirionRun>;
 
-/** Variables Tirion never needs: our own service tokens stay out of the model-driven process. */
-export const WITHHELD_ENV = ["GITHUB_TOKEN", "SONAR_TOKEN"] as const;
+/**
+ * Variables Tirion never needs: our own service tokens, webhook URLs, and orchestrator state paths
+ * stay out of the model-driven process. Provider credentials used by Tirion itself (e.g. model keys)
+ * are intentionally left alone so configured profiles keep working.
+ */
+export const WITHHELD_ENV = [
+  "GITHUB_TOKEN",
+  "GITHUB_API_URL",
+  "SONAR_TOKEN",
+  "SONAR_ORGANIZATION",
+  "SONAR_PROJECT_KEY",
+  "SONAR_HOST_URL",
+  "DISCORD_WEBHOOK_URL",
+  "OMEGA_HOME",
+  "NIGHTSHIFT_GIT_BIN",
+  "NIGHTSHIFT_TZ",
+  "NIGHTSHIFT_RUN_HOURS",
+] as const;
 
 /** The environment a Tirion process gets: ours without the withheld tokens, plus `extra`. */
 export function tirionEnv(base: NodeJS.ProcessEnv, extra: Readonly<Record<string, string>> = {}): NodeJS.ProcessEnv {

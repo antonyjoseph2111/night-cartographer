@@ -12,6 +12,7 @@ Both files are generated deterministically from the same `NightFacts` parsed out
 | `timeZone` | `string` | IANA time zone configured for the report (e.g. `"UTC"`, `"Europe/London"`). |
 | `generatedAt` | `string` (ISO-8601) | Timestamp when the report was generated. |
 | `opener` | `string \| null` | Optional one-line AI-written opener if `--ai-opener` was used; `null` otherwise. |
+| `runLogHash` | `string \| null` | Final SHA-256 chain hash of `run-log.jsonl` when the report was generated, binding the report to the event ledger. |
 | `facts` | `MorningReportFacts` | All deterministic night facts extracted from `run-log.jsonl`. |
 
 ## `facts` object
@@ -38,6 +39,7 @@ Both files are generated deterministically from the same `NightFacts` parsed out
 | `holds` | `Hold[]` | Non-limit holds (e.g. spend budget exhausted). |
 | `otherJobs` | `OtherJob[]` | Non-fix jobs (`sonar-sweep:*`, `demo-*`, `map:*`, etc.) that reached a `job-outcome`. |
 | `claims` | `ClaimsSummary` | Verified/unverified mapper claims, cross-check contradictions, and earlier claims proved wrong. |
+| `manifest` | `{ nodeVersion, configHash, omegaVersion, repos } \| null` | Startup reproducibility manifest from the latest `run-manifest` event, or `null`. |
 | `lines` | `number` | Number of valid run-log events read for the night. |
 | `unreadable` | `number` | Number of torn or unparseable lines in `run-log.jsonl`. |
 

@@ -5,8 +5,27 @@ import { tempDir } from "../test-helpers.js";
 import { omegaTirionRunner, processGroupSandbox, tirionEnv } from "./runner.js";
 
 describe("tirionEnv", () => {
-  it("withholds our service tokens and adds extras", () => {
-    expect(tirionEnv({ PATH: "/bin", GITHUB_TOKEN: "g", SONAR_TOKEN: "s" }, { A: "1" })).toEqual({ PATH: "/bin", A: "1" });
+  it("withholds orchestrator secrets and config vars while keeping provider vars and extras", () => {
+    expect(
+      tirionEnv(
+        {
+          PATH: "/bin",
+          GEMINI_API_KEY: "provider-key",
+          GITHUB_TOKEN: "g",
+          GITHUB_API_URL: "https://api.example",
+          SONAR_TOKEN: "s",
+          SONAR_ORGANIZATION: "org",
+          SONAR_PROJECT_KEY: "proj",
+          SONAR_HOST_URL: "https://sonar.example",
+          DISCORD_WEBHOOK_URL: "https://discord.example/webhook",
+          OMEGA_HOME: "/home/u/.omega",
+          NIGHTSHIFT_GIT_BIN: "/usr/bin/git",
+          NIGHTSHIFT_TZ: "UTC",
+          NIGHTSHIFT_RUN_HOURS: "7",
+        },
+        { A: "1" },
+      ),
+    ).toEqual({ PATH: "/bin", GEMINI_API_KEY: "provider-key", A: "1" });
   });
 });
 

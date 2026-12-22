@@ -2,7 +2,7 @@ import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { makeGitRepo } from "../test-helpers.js";
-import { MAX_REASONS, changeViolations, findTests, guardRules } from "./change-guard.js";
+import { MAX_REASONS, changeViolations, countAssertions, findTests, guardRules, proofTestViolations } from "./change-guard.js";
 import { commitAll, headSha, readChanges } from "./git.js";
 
 type Files = Readonly<Record<string, string | null>>;
@@ -160,5 +160,30 @@ describe("the reasons and rules", () => {
   it("names the repo's excluded globs when it has any", () => {
     expect(guardRules(["**/migrations/**"])).toContain("matching `**/migrations/**`;");
     expect(guardRules([])).not.toContain("matching");
+  });
+
+  it("rejects removing assertions from a test file while allowing moves and additions", () => {
+    const before = 'it("adds", () => { expect(1 + 1).toBe(2); expect(2 + 2).toBe(4); });\n';
+    const weakened = 'it("adds", () => { expect(1 + 1).toBe(2); });\n';
+    const commented = 'it("adds", () => { expect(1 + 1).toBe(2);\n// expect(2 + 2).toBe(4);\n});\n';
+    expect(countAssertions(before)).toBe(2);
+    expect(countAssertions(commented)).toBe(1);
+    expect(
+      changeViolations([{ path: TEST, status: "M", added: [], removed: [], before, after: weakened }]),
+    ).toEqual([`${TEST}: removes 1 assertion(s) (2 -> 1)`]);
+    expect(
+      changeViolations([{ path: TEST, status: "M", added: [], removed: [], before, after: commented }]),
+    ).toEqual([`${TEST}: removes 1 assertion(s) (2 -> 1)`]);
+    // Moving a test file with all assertions intact is allowed.
+    expect(
+      changeViolations([
+        { path: TEST, status: "D", added: [], removed: [], before, after: "" },
+        { path: "src/b.test.ts", status: "A", added: [], removed: [], before: "", after: before },
+      ]),
+    ).toEqual([]);
+    // Locked proof tests cannot be modified at all.
+    expect(
+      proofTestViolations([{ path: "src/proof.test.ts", status: "M", added: [], removed: [] }], ["./src/proof.test.ts"]),
+    ).toEqual(["src/proof.test.ts: locked proof test must not be modified"]);
   });
 });

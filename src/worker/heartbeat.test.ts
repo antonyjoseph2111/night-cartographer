@@ -68,4 +68,34 @@ describe("startHeartbeat", () => {
     heartbeat.stop();
     expect(queue.getLiveByIdempotencyKey("job-1")?.leaseExpiresAt).toBeGreaterThan(before);
   });
+
+  it("tracks step progress separately from liveness renewals and detects stalls", () => {
+    const { queue, leaseId, advance } = leasedQueue();
+    const manual = manualTimers();
+    let clock = 10_000;
+    const heartbeat = startHeartbeat(queue, leaseId, 30, undefined, manual.timers, () => clock);
+
+    expect(heartbeat.lastProgressAt).toBe(10_000);
+    expect(heartbeat.currentStep).toBeUndefined();
+    expect(heartbeat.isStalled(5_000)).toBe(false);
+
+    // Lease renewals keep firing, but without recordProgress the step is still stalled.
+    advance(80);
+    manual.tick();
+    clock = 15_000;
+    expect(heartbeat.lostReason).toBeUndefined();
+    expect(heartbeat.isStalled(5_000)).toBe(true);
+
+    // Recording progress resets the stall clock and tracks the current step.
+    heartbeat.recordProgress("gate-0");
+    expect(heartbeat.lastProgressAt).toBe(15_000);
+    expect(heartbeat.currentStep).toBe("gate-0");
+    expect(heartbeat.isStalled(5_000)).toBe(false);
+
+    clock = 19_999;
+    expect(heartbeat.isStalled(5_000)).toBe(false);
+    clock = 20_000;
+    expect(heartbeat.isStalled(5_000)).toBe(true);
+    heartbeat.stop();
+  });
 });

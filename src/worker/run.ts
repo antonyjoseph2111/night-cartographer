@@ -1,10 +1,11 @@
 import { mkdirSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { FileOmegaDurableTaskJournalStore } from "@future-agi/omega-core";
 import { loadNightshiftConfig, repoNamed, type NightshiftConfig } from "../config/nightshift.js";
 import { openFallbackBudget, openMapBudget, openTirionBudget, type TirionBudget } from "../gatekeeper/budget.js";
 import { openInFlightTracker } from "../gatekeeper/in-flight.js";
-import { appendRunLog, readRunLog, type RunLogLine } from "../gatekeeper/run-log.js";
+import { appendRunLog, buildRunManifest, fileSha256, readPackageVersion, readRunLog, type RunLogLine } from "../gatekeeper/run-log.js";
 import { MAP_JOB_TYPE, fixJobsRun, mapJobSteps, nextMapJob, type MapDeps } from "../map/job.js";
 import {
   NIGHT_OVER_REASON,
@@ -79,6 +80,15 @@ function sweepTargets(config: NightshiftConfig, sweep: string): string[] {
   return sweep === "all" ? config.repos.map((r) => r.name) : [repoNamed(config, sweep).name];
 }
 
+function omegaCoreVersion(): string | null {
+  try {
+    const dir = dirname(fileURLToPath(import.meta.resolve("@future-agi/omega-core")));
+    return readPackageVersion(join(dir, "..", "package.json")) ?? readPackageVersion(join(dir, "..", "..", "package.json"));
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The worker: open the queue, return leases left by a dead worker at once, submit the demo job, a job
  * file or tonight's sonar sweeps, then drain, all inside one Omega durable run. With `runHours` it stays
@@ -151,6 +161,22 @@ export async function runWorker(
       fallbackBudgetUsed: fallbackBudget.used(),
       fallbackBudgetMax: fallbackBudget.max,
     });
+    appendRunLog(
+      runLog,
+      buildRunManifest({
+        at: at(),
+        workerId,
+        night: budget.night,
+        nodeVersion: process.version,
+        configHash: fileSha256(args.configPath),
+        omegaVersion: omegaCoreVersion(),
+        repos: config.repos.map((r) => ({ name: r.name, fork: r.fork, base: r.base })),
+        maxTirionRunsPerNight: config.budget.maxTirionRunsPerNight,
+        maxFallbackRunsPerNight: config.budget.maxFallbackRunsPerNight,
+        maxRepairRounds: config.sonarFix.maxRepairRounds,
+        topIssues: config.sonarFix.topIssues,
+      }),
+    );
     const submit = (job: Job, label: string) => {
       const { deduped } = submitJob(queue, job);
       log(`${label} ${deduped ? "already submitted (deduped)" : "submitted"}`);

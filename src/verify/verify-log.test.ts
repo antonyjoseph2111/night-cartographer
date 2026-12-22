@@ -1,7 +1,17 @@
 import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { GENESIS_HASH, appendRunLog, canonicalJson, computeRunLogHash, lastRunLogHash, verifyRunLogChain } from "../gatekeeper/run-log.js";
+import {
+  GENESIS_HASH,
+  appendRunLog,
+  buildRunManifest,
+  canonicalJson,
+  computeRunLogHash,
+  fileSha256,
+  lastRunLogHash,
+  readPackageVersion,
+  verifyRunLogChain,
+} from "../gatekeeper/run-log.js";
 import { runLogPath } from "../gatekeeper/sonar-fix.js";
 import { tempDir } from "../test-helpers.js";
 import { parseWorkerArgs } from "../worker/args.js";
@@ -228,5 +238,39 @@ describe("verifyNightStores", () => {
       minHours: 0.5,
     });
     expect(() => parseVerifyLogArgs(["--data", "/d", "--min-hours", "-1"])).toThrow("--min-hours must be a non-negative number");
+  });
+
+  it("chains run-manifest events and hashes config/package metadata", () => {
+    const dir = tempDir();
+    const cfg = join(dir, "nightshift.yaml");
+    writeFileSync(cfg, "repos: []\n");
+    const pkg = join(dir, "package.json");
+    writeFileSync(pkg, JSON.stringify({ name: "x", version: "1.5.0" }));
+    const manifest = buildRunManifest({
+      at: "2026-12-20T00:00:00.000Z",
+      workerId: "w1",
+      night: "2026-12-19",
+      nodeVersion: process.version,
+      configHash: fileSha256(cfg),
+      omegaVersion: readPackageVersion(pkg),
+      repos: [{ name: "r", fork: "o/r", base: "main" }],
+      maxTirionRunsPerNight: 80,
+      maxFallbackRunsPerNight: 10,
+      maxRepairRounds: 2,
+      topIssues: 25,
+    });
+    expect(manifest.configHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(manifest.omegaVersion).toBe("1.5.0");
+    expect(fileSha256(join(dir, "missing.yaml"))).toBeNull();
+    expect(readPackageVersion(join(dir, "missing.json"))).toBeNull();
+    const badPkg = join(dir, "bad.json");
+    writeFileSync(badPkg, "{not json");
+    expect(readPackageVersion(badPkg)).toBeNull();
+
+    const file = join(dir, "run-log.jsonl");
+    appendRunLog(file, manifest);
+    const verified = verifyRunLogChain(file, { minDurationMs: 0 });
+    expect(verified.ok).toBe(true);
+    expect(verified.lines).toBe(1);
   });
 });

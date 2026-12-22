@@ -3,7 +3,7 @@ import { join } from "node:path";
 import type { JsonObject, JsonValue, WorkQueueItem } from "@future-agi/omega-core";
 import { describeModel, modelFor, repoNamed, type NightshiftConfig, type RepoConfig } from "../config/nightshift.js";
 import { nextNightStart, type TirionBudget } from "../gatekeeper/budget.js";
-import { ensureClone, git } from "../gatekeeper/git.js";
+import { ensureClone, git, headSha } from "../gatekeeper/git.js";
 import { readRunLog, withRunLog, type RunLogLine } from "../gatekeeper/run-log.js";
 import { runLogPath, safeId } from "../gatekeeper/sonar-fix.js";
 import type { Job } from "../jobs/job.js";
@@ -200,7 +200,7 @@ export function mapJobSteps(job: Job, deps: MapDeps): SagaStep[] {
         await git(clonePath, ["worktree", "add", "--quiet", "--detach", worktree, ref]);
       }
       if (!existsSync(join(worktree, path))) throw new Error(`${repo.name}: configured ${kind} path does not exist: ${path}`);
-      return { repo: repo.name, target: path };
+      return { repo: repo.name, target: path, commit: await headSha(worktree) };
     },
     compensate: () => undefined,
   };
@@ -230,18 +230,20 @@ export function mapJobSteps(job: Job, deps: MapDeps): SagaStep[] {
     stepId: "verify",
     run: async (context) => {
       const candidates = (obj(context.priorResults?.["map"])["candidates"] ?? []) as unknown as Claim[];
+      const rawCommit = obj(context.priorResults?.["checkout"])["commit"];
+      const commitField = typeof rawCommit === "string" && rawCommit !== "" ? { commit: rawCommit } : {};
       const checked: CheckedClaim[] = [];
       const open: { claim: Claim; index: number }[] = [];
       for (const claim of candidates) {
         if (kind === "doc" && claim.property === "exists" && isAboutLink(worktree, claim)) continue;
-        const base = { ...claim, source: kind, target: path, status: "unverified" as const, cited: false, refuted: false };
+        const base = { ...claim, source: kind, target: path, status: "unverified" as const, cited: false, refuted: false, ...commitField };
         const outside = claim.file !== path && !claim.file.startsWith(`${trimTrailingSlashes(path)}/`);
         const problem = outside ? `cites ${claim.file}, outside ${path}` : citationProblem(worktree, claim);
         if (problem !== undefined) checked.push({ ...base, reason: problem });
         else if (PLAIN_PROPERTIES.includes(claim.property)) {
           const { verdict, reason, counter, evidence } = checkPlain(worktree, claim);
           checked.push({ ...base, cited: true, status: verdict === "verified" ? "verified" : "unverified", refuted: verdict === "refuted", reason, ...(evidence === undefined ? {} : { evidence }) });
-          if (counter !== undefined) checked.push({ ...counter, source: "code", target: path, status: "verified", cited: true, refuted: false, reason: "read from package.json" });
+          if (counter !== undefined) checked.push({ ...counter, source: "code", target: path, status: "verified", cited: true, refuted: false, reason: "read from package.json", ...commitField });
         } else {
           open.push({ claim, index: checked.length });
           checked.push({ ...base, cited: true, reason: "not checked" });
