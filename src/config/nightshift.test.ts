@@ -282,7 +282,15 @@ describe("normalizePathPrefix", () => {
 describe("loadNightshiftConfig", () => {
   it("the repo's nightshift.yaml holds the documented models, limits, and actual monorepo config", () => {
     const cfg = loadNightshiftConfig(REPO_CONFIG);
-    expect(cfg.models).toEqual(DEFAULT_CONFIG.models);
+    expect(cfg.models).toEqual({
+      agents: {
+        fixer: { profile: "openrouter", model: "anthropic/claude-sonnet-5.5" },
+        mapper: { profile: "openrouter", model: "anthropic/claude-haiku-5.5" },
+        verifier: { profile: "openrouter", model: "anthropic/claude-sonnet-5.5" },
+        reporter: { profile: "openrouter", model: "anthropic/claude-haiku-5.5" },
+      },
+      fallback: { profile: "openrouter", model: "google/gemini-3.8-flash" },
+    });
     expect(cfg.limits).toEqual(DEFAULT_CONFIG.limits);
     expect(cfg.sonarFix).toEqual({ ...DEFAULT_CONFIG.sonarFix, skipIssuesFile: join(dirname(REPO_CONFIG), "skip-issues.txt") });
     expect(DEFAULT_CONFIG.sonarFix.skipIssuesFile).toBeUndefined();

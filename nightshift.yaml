@@ -3,12 +3,12 @@
 # The Tirion provider profile and model each agent runs on
 # (passed as --build-provider-profile and --build-base-model).
 models:
-  fixer: { profile: claude-plan, model: claude-sonnet-5-5 }
-  mapper: { profile: claude-plan, model: claude-haiku-5-5 }
-  verifier: { profile: claude-plan, model: claude-sonnet-5-5 }
-  reporter: { profile: claude-plan, model: claude-haiku-5-5 }
+  fixer: { profile: openrouter, model: anthropic/claude-sonnet-5.5 }
+  mapper: { profile: openrouter, model: anthropic/claude-haiku-5.5 }
+  verifier: { profile: openrouter, model: anthropic/claude-sonnet-5.5 }
+  reporter: { profile: openrouter, model: anthropic/claude-haiku-5.5 }
   # Used for a job that has waited on a usage limit longer than limits.max_wait_minutes.
-  fallback: { profile: google, model: gemini-3.8-flash }
+  fallback: { profile: openrouter, model: google/gemini-3.8-flash }
 
 # A job that hits a usage or rate limit goes back to the queue instead of failing.
 limits:
