@@ -116,6 +116,21 @@ describe("runWorker with a sonar sweep", () => {
     expect(existsSync(join(dataDir, "repos", "shop", ".git"))).toBe(true);
   }, 30_000);
 
+  it("loads the skip file from beside nightshift.yaml and leaves a skipped issue's fork work alone", async () => {
+    const { dataDir, args, boundaries, github } = setupShop();
+    const configPath = join(dataDir, "nightshift.yaml");
+    writeFileSync(configPath, readFileSync(configPath, "utf8").replace("max_repair_rounds: 1 }", "max_repair_rounds: 1, skip_issues_file: skip.txt }"));
+    writeFileSync(join(dataDir, "skip.txt"), "# needs a human\nAY-1\n");
+
+    const messages: string[] = [];
+    const outcomes = await runWorker(args, (m) => void messages.push(m), boundaries);
+
+    expect(outcomes.map((o) => o.kind)).toEqual(["done"]);
+    expect(messages).toContain("skip AY-1: in skip file");
+    expect(messages).toContain("sweep shop: 1 open issues, picked 0, enqueued 0 fix job(s) (0 already queued, 1 skipped)");
+    expect(github.calls).toEqual([]);
+  }, 30_000);
+
   it("refuses to sweep a repo nightshift.yaml does not list", async () => {
     const dataDir = tempDir();
     await expect(runWorker(parseWorkerArgs(["--data", dataDir, "--config", join(dataDir, "none.yaml"), "--sweep", "shop"]), () => undefined)).rejects.toThrow(

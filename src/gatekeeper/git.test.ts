@@ -1,11 +1,12 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { makeFork } from "../../test/fixtures/gatekeeper/fakes.js";
+import { branchSha, makeFork } from "../../test/fixtures/gatekeeper/fakes.js";
 import { resetGitBinCache } from "../git-bin.js";
 import { isAlive, tempDir, waitFor } from "../test-helpers.js";
 import {
   changedFilesBetween,
+  commitAll,
   currentBranch,
   ensureBaseCheckout,
   ensureClone,
@@ -13,6 +14,7 @@ import {
   ensureWorktreeInstalled,
   git,
   gitAuthEnv,
+  pushBranch,
   removeWorktree,
   runCommand,
   runTestCommands,
@@ -101,6 +103,24 @@ describe("worktrees", () => {
     }
     expect(existsSync(join(outside, "keep"))).toBe(true);
     expect(existsSync(join(clone, ".git"))).toBe(true);
+  });
+
+  it("does not push over a branch already on the fork that this clone never pushed", async () => {
+    const fork = makeFork();
+    const context = { remoteUrl: fork };
+    const push = async (content: string): Promise<void> => {
+      const clone = join(tempDir(), "clone");
+      await ensureClone(clone, "main", context);
+      const wt = join(tempDir(), "wt");
+      await ensureWorktree(clone, wt, "nightshift/x", "main");
+      writeFileSync(join(wt, "fix.txt"), content);
+      await commitAll(wt, content);
+      await pushBranch(wt, "nightshift/x", context);
+    };
+    await push("earlier night");
+    const before = branchSha(fork, "nightshift/x");
+    await expect(push("new night")).rejects.toThrow("git push failed");
+    expect(branchSha(fork, "nightshift/x")).toBe(before);
   });
 
   it("prepares a base checkout, reuses yarn cache in worktrees, and re-installs only when yarn.lock changes", async () => {

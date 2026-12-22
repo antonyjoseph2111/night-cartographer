@@ -47,6 +47,7 @@ import {
 } from "./git.js";
 import { openInFlightTracker, type InFlightPrTracker } from "./in-flight.js";
 import { parseNeedsHuman, type HumanDecision } from "./needs-human.js";
+import { pickNewIssues, readSkipList } from "./new-issues.js";
 import { fixPrompt, repairPrompt, type RepairFeedback } from "./prompt.js";
 import { latest, withRunLog } from "./run-log.js";
 
@@ -683,12 +684,24 @@ export function sonarSweepSteps(job: Job, deps: GatekeeperDeps): SagaStep[] {
       const attempted = deps.attempted?.() ?? new Set<string>();
       const { eligible, leftOut } = filterIssues(snapshot.issues, repo.issues);
       const fresh = eligible.filter((issue) => !attempted.has(fixJobId(repo.name, issue.key)));
-      const picked = topIssues({ issues: fresh }, deps.config.sonarFix.topIssues);
+      const listed = readSkipList(deps.config.sonarFix.skipIssuesFile);
+      // A branch on the fork is an earlier night's work, whatever became of its PR. A GitHub error fails the sweep.
+      const skipReason = async (issue: SonarIssue): Promise<string | undefined> => {
+        if (listed.has(issue.key)) return "in skip file";
+        const github = deps.github();
+        const branch = branchFor(issue.key);
+        if (!(await github.branchExists(repo.fork, branch))) return undefined;
+        const pr = await github.findPullRequest(repo.fork, branch);
+        return `branch already on the fork (${pr === undefined ? "no PR" : `PR #${pr.number}`})`;
+      };
+      // Every check is done before the first job is queued, so a failed sweep queues nothing.
+      const { picked, skipped } = await pickNewIssues((n) => topIssues({ issues: fresh }, n), deps.config.sonarFix.topIssues, skipReason);
+      for (const { key, reason } of skipped) deps.log?.(`skip ${key}: ${reason}`);
       let enqueued = 0;
       for (const issue of picked) if (!deps.enqueue(fixJob(repo.name, issue)).deduped) enqueued++;
       deps.log?.(
         `sweep ${repo.name}: ${snapshot.issues.length} open issues${repo.issues === undefined ? "" : ` (${leftOut} left out by the issues filter)`}, picked ${picked.length}, ` +
-          `enqueued ${enqueued} fix job(s) (${picked.length - enqueued} already queued)`,
+          `enqueued ${enqueued} fix job(s) (${picked.length - enqueued} already queued, ${skipped.length} skipped)`,
       );
       return { repo: repo.name, issues: snapshot.issues.length, left_out: leftOut, picked: picked.map((i) => i.key), enqueued, deduped: picked.length - enqueued };
     },

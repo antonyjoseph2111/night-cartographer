@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { FileOmegaDurableTaskJournalStore, type WorkQueue } from "@future-agi/omega-core";
 import { branchSha, fakeGitHub, fakeSonar, makeFork, rawIssue } from "../../test/fixtures/gatekeeper/fakes.js";
 import { parseNightshiftConfig } from "../config/nightshift.js";
-import { createGitHubClient } from "../github/client.js";
+import { createGitHubClient, type HttpFetch } from "../github/client.js";
 import { openJobQueue, recoverStaleWork, submitJob } from "../jobs/queue.js";
 import { journalPath, queuePath } from "../paths.js";
 import { generateReport } from "../report/generate.js";
@@ -53,7 +53,7 @@ interface Scenario {
   readonly issues?: number;
   /** Replaces the git removal of a finished job's worktree. */
   readonly removeWorktree?: GatekeeperDeps["removeWorktree"];
-  /** Makes GitHub unusable, so the job fails after its branch is pushed. */
+  /** Makes GitHub refuse every write, so the job fails after its branch is pushed. */
   readonly githubFails?: boolean;
 }
 
@@ -85,10 +85,10 @@ function setup(scenario: Scenario) {
     config,
     dataDir,
     sonar: () => sonarClient,
-    github: () => {
-      if (scenario.githubFails === true) throw new Error("github is down");
-      return createGitHubClient({ token: "gh-token" }, github.fetch);
-    },
+    github: () =>
+      createGitHubClient({ token: "gh-token" }, async (url, init) =>
+        scenario.githubFails === true && init.method !== "GET" ? { status: 500, ok: false, text: async () => "" } : github.fetch(url, init),
+      ),
     githubToken: () => "gh-token",
     budget,
     enqueue: (job) => submitJob(queue, job),
@@ -170,7 +170,7 @@ describe("sonar-fix job", () => {
     expect(prompt).toContain("- Rule: typescript:S2259");
     expect(prompt).toContain("- File: README.md:1");
     expect(prompt).toContain("never\nmark the issue as false positive");
-    expect(s.messages).toContain("sweep shop: 1 open issues, picked 1, enqueued 1 fix job(s) (0 already queued)");
+    expect(s.messages).toContain("sweep shop: 1 open issues, picked 1, enqueued 1 fix job(s) (0 already queued, 0 skipped)");
   }, 30_000);
 
   it("a fix that fails the gate is repaired in the same Tirion session and passes", async () => {
@@ -249,7 +249,7 @@ describe("the issues filter", () => {
       config,
       dataDir,
       sonar: () => createSonarClient({ http: createSonarHttp({ baseUrl: "https://sonarcloud.io", token: "t", organization: "acme" }, fetch), organization: "acme" }),
-      github: () => createGitHubClient({ token: "gh" }),
+      github: () => createGitHubClient({ token: "gh" }, fakeGitHub("acme/shop").fetch),
       githubToken: () => undefined,
       budget: openTirionBudget({ maxRuns: 1, dir: join(dataDir, "budget"), now: Date.now() }),
       enqueue: (job) => {
@@ -260,8 +260,122 @@ describe("the issues filter", () => {
     });
     await steps[0]?.run({ stepId: "sweep", idempotencyKey: "k" });
     expect(queued).toEqual(["sonar-fix:shop:C"]);
-    expect(messages).toEqual(["sweep shop: 3 open issues (2 left out by the issues filter), picked 1, enqueued 1 fix job(s) (0 already queued)"]);
+    expect(messages).toEqual(["sweep shop: 3 open issues (2 left out by the issues filter), picked 1, enqueued 1 fix job(s) (0 already queued, 0 skipped)"]);
     expect(JSON.parse(readFileSync(runLogPath(dataDir), "utf8"))).toMatchObject({ data: { issues: 3, left_out: 2 } });
+  });
+});
+
+describe("issues an earlier night worked on", () => {
+  const KEYS = ["AY-1", "AY-2", "AY-3", "AY-4", "AY-5"];
+  const branchOfKey = (key: string): string => `nightshift/sonar-${key}`;
+
+  interface Earlier {
+    /** Keys whose branch is on the fork. */
+    readonly branches?: readonly string[];
+    readonly prs?: readonly { readonly key: string; readonly state: "open" | "closed" }[];
+    /** The skip file's text; absent means the setting points at a file that does not exist. */
+    readonly skipFile?: string;
+    readonly topIssues?: number;
+    /** Answers instead of the fake GitHub. */
+    readonly githubFetch?: HttpFetch;
+  }
+
+  /** A sweep of five issues, ranked AY-1 to AY-5 by line, against what an earlier night left behind. */
+  function sweep(earlier: Earlier) {
+    const dataDir = tempDir();
+    const issues = KEYS.map((key, i) => rawIssue(key, PROJECT, "BUG", "MAJOR", i + 1));
+    const sonar = fakeSonar({ projectKey: PROJECT, issues, gates: ["OK"], fork: "", branchOf: () => undefined });
+    const github = fakeGitHub("acme/shop", () => (earlier.branches ?? []).map(branchOfKey));
+    for (const [i, pr] of (earlier.prs ?? []).entries()) {
+      github.prs.push({ number: i + 7, head: branchOfKey(pr.key), base: "main", title: "t", state: pr.state, comments: [] });
+    }
+    const skipIssuesFile = join(dataDir, "skip-issues.txt");
+    if (earlier.skipFile !== undefined) writeFileSync(skipIssuesFile, earlier.skipFile);
+    const parsed = parseNightshiftConfig({
+      repos: [{ name: "shop", fork: "acme/shop", sonarProjectKey: PROJECT, testCommand: "true", defaultBranch: "main" }],
+      sonar_fix: { top_issues: earlier.topIssues ?? 5 },
+    });
+    const messages: string[] = [];
+    const queued: string[] = [];
+    const steps = sonarSweepSteps(sweepJob("shop", "2026-12-19"), {
+      config: { ...parsed, sonarFix: { ...parsed.sonarFix, skipIssuesFile } },
+      dataDir,
+      sonar: () => createSonarClient({ http: createSonarHttp({ baseUrl: "https://sonarcloud.io", token: "t", organization: "acme" }, sonar.fetch), organization: "acme" }),
+      github: () => createGitHubClient({ token: "gh", allowedTargets: [{ repo: "acme/shop", base: "main" }] }, earlier.githubFetch ?? github.fetch),
+      githubToken: () => undefined,
+      budget: openTirionBudget({ maxRuns: 1, dir: join(dataDir, "budget"), now: Date.now() }),
+      enqueue: (job) => {
+        queued.push(job.step_id.replace("sonar-fix:shop:", ""));
+        return { deduped: false };
+      },
+      log: (m) => void messages.push(m),
+    });
+    const run = async () => await steps[0]?.run({ stepId: "sweep", idempotencyKey: "k" });
+    const skips = () => messages.filter((m) => m.startsWith("skip "));
+    return { run, queued, messages, skips, github };
+  }
+
+  it.each([
+    ["an open PR", [{ key: "AY-1", state: "open" as const }], "PR #7"],
+    ["a closed PR", [{ key: "AY-1", state: "closed" as const }], "PR #7"],
+    ["a closed PR and a newer open one", [{ key: "AY-1", state: "closed" as const }, { key: "AY-1", state: "open" as const }], "PR #8"],
+    ["no PR", [], "no PR"],
+  ])("skips an issue whose branch is on the fork with %s, only reading from GitHub", async (_name, prs, label) => {
+    const s = sweep({ branches: ["AY-1"], prs });
+    await s.run();
+    expect(s.queued).toEqual(["AY-2", "AY-3", "AY-4", "AY-5"]);
+    expect(s.skips()).toEqual([`skip AY-1: branch already on the fork (${label})`]);
+    expect(s.messages).toContain("sweep shop: 5 open issues, picked 4, enqueued 4 fix job(s) (0 already queued, 1 skipped)");
+    expect(s.github.calls.every((c) => c.method === "GET")).toBe(true);
+  });
+
+  it("does not mistake a longer branch name for the issue's own", async () => {
+    const s = sweep({ branches: ["AY-10"] });
+    await s.run();
+    expect(s.queued).toEqual(KEYS);
+    expect(s.skips()).toEqual([]);
+  });
+
+  it("skips a key in the skip file without asking GitHub about it", async () => {
+    const s = sweep({ skipFile: "# left for me\n\nAY-2\n" });
+    await s.run();
+    expect(s.queued).toEqual(["AY-1", "AY-3", "AY-4", "AY-5"]);
+    expect(s.skips()).toEqual(["skip AY-2: in skip file"]);
+    expect(s.github.calls.some((c) => c.path.includes("AY-2"))).toBe(false);
+  });
+
+  it("skips nothing from a skip file that does not exist", async () => {
+    const s = sweep({});
+    await s.run();
+    expect(s.queued).toEqual(KEYS);
+    expect(s.skips()).toEqual([]);
+  });
+
+  it("goes down the list until top_issues new ones are picked", async () => {
+    const s = sweep({ topIssues: 2, branches: ["AY-1", "AY-3"], skipFile: "AY-2\n" });
+    await s.run();
+    expect(s.queued).toEqual(["AY-4", "AY-5"]);
+    expect(s.skips()).toEqual(["skip AY-1: branch already on the fork (no PR)", "skip AY-2: in skip file", "skip AY-3: branch already on the fork (no PR)"]);
+    expect(s.messages).toContain("sweep shop: 5 open issues, picked 2, enqueued 2 fix job(s) (0 already queued, 3 skipped)");
+  });
+
+  it.each([
+    ["the network is down", async () => Promise.reject(new Error("fetch failed")), "fetch failed"],
+    ["the rate limit is hit", async () => ({ status: 403, ok: false, text: async () => '{"message":"API rate limit exceeded"}' }), "answered 403: API rate limit exceeded"],
+    ["the fork cannot be seen", async () => ({ status: 404, ok: false, text: async () => '{"message":"Not Found"}' }), "answered 404: Not Found"],
+  ])("fails the sweep and queues nothing when %s", async (_name, githubFetch: HttpFetch, error) => {
+    const s = sweep({ githubFetch });
+    await expect(s.run()).rejects.toThrow(error);
+    expect(s.queued).toEqual([]);
+  });
+
+  it("queues nothing when a check fails after others have passed", async () => {
+    let calls = 0;
+    const s = sweep({
+      githubFetch: async () => (++calls <= 2 ? { status: 200, ok: true, text: async () => "[]" } : { status: 502, ok: false, text: async () => "" }),
+    });
+    await expect(s.run()).rejects.toThrow("answered 502");
+    expect(s.queued).toEqual([]);
   });
 });
 
